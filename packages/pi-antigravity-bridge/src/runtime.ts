@@ -33,8 +33,7 @@ import { SessionStore, type AgySession } from "./sessions.js";
 
 const REALM_KEY = Symbol.for("pi-antigravity-bridge.runtime");
 const REALM_BRAND = Symbol.for("pi-antigravity-bridge.realm.brand");
-const REALM_VERSION_KEY = Symbol.for("pi-antigravity-bridge.realm.version");
-const REALM_VERSION = 2;
+const LEGACY_FORKS_KEY = Symbol.for("pi-antigravity-bridge.realm.legacy-forks");
 const PENDING_FORK_TTL_MS = 30_000;
 
 interface PendingForkEntry {
@@ -129,23 +128,38 @@ const NO_TURN = "no active antigravity turn; the pi tool bridge only works while
 const SEVERAL_TURNS =
 	"several antigravity sessions are streaming in this process and this request carries no session token";
 
+function stashPendingFork(
+	entries: Map<string, PendingForkEntry>,
+	previousSessionFile: string,
+	entryCount: number,
+	record: AgySession,
+): void {
+	entries.set(previousSessionFile, { record, entryCount, createdAt: Date.now() });
+}
+
+function consumePendingFork(
+	entries: Map<string, PendingForkEntry>,
+	previousSessionFile: string,
+	entryCount: number,
+): { record?: AgySession; miss?: "expired" | "entry-count-mismatch" } {
+	const entry = entries.get(previousSessionFile);
+	if (!entry) return {};
+	entries.delete(previousSessionFile);
+	if (Date.now() - entry.createdAt > PENDING_FORK_TTL_MS) return { miss: "expired" };
+	if (entry.entryCount !== entryCount) return { miss: "entry-count-mismatch" };
+	return { record: entry.record };
+}
+
 class Realm implements BridgeRealm {
 	readonly [REALM_BRAND] = true;
-	readonly [REALM_VERSION_KEY] = REALM_VERSION;
 	#store: SessionStore | undefined;
 	readonly #members = new Set<Member>();
 	readonly #claims = new WeakMap<AbortSignal, Member>();
 	readonly #pendingForks = new Map<string, PendingForkEntry>();
 	#starting: Promise<McpStartResult> | null = null;
 	#server: McpServerHandle | null = null;
-	#closing: Promise<void>;
+	#closing: Promise<void> = Promise.resolve();
 	#approvalGateTools: "changes" | "all" = "changes";
-
-	constructor(priorClose: Promise<void> = Promise.resolve()) {
-		this.#closing = priorClose.catch(() => {
-			/* best effort */
-		});
-	}
 
 	setApprovalGateTools(gateTools: "changes" | "all"): void {
 		this.#approvalGateTools = gateTools;
@@ -186,19 +200,14 @@ class Realm implements BridgeRealm {
 	}
 
 	stashFork(previousSessionFile: string, entryCount: number, record: AgySession): void {
-		this.#pendingForks.set(previousSessionFile, { record, entryCount, createdAt: Date.now() });
+		stashPendingFork(this.#pendingForks, previousSessionFile, entryCount, record);
 	}
 
 	consumeFork(
 		previousSessionFile: string,
 		entryCount: number,
 	): { record?: AgySession; miss?: "expired" | "entry-count-mismatch" } {
-		const entry = this.#pendingForks.get(previousSessionFile);
-		if (!entry) return {};
-		this.#pendingForks.delete(previousSessionFile);
-		if (Date.now() - entry.createdAt > PENDING_FORK_TTL_MS) return { miss: "expired" };
-		if (entry.entryCount !== entryCount) return { miss: "entry-count-mismatch" };
-		return { record: entry.record };
+		return consumePendingFork(this.#pendingForks, previousSessionFile, entryCount);
 	}
 
 	clearForkFor(previousSessionFile: string): void {
@@ -287,10 +296,7 @@ class Realm implements BridgeRealm {
 		const starting = this.#starting;
 		this.#starting = null;
 		this.#server = null;
-		if (!starting) {
-			await this.#closing;
-			return;
-		}
+		if (!starting) return;
 		this.#closing = (async () => {
 			const started = await starting;
 			await started.handle?.close();
@@ -384,46 +390,142 @@ function refusedStream(model: Model<Api>, message: string): AssistantMessageEven
 	return stream;
 }
 
-const REQUIRED_REALM_METHODS = [
-	"streamSimple",
-	"join",
+const CORE_REALM_METHODS = ["streamSimple", "join"] as const satisfies ReadonlyArray<keyof BridgeRealm>;
+const FORK_REALM_METHODS = [
 	"stashFork",
 	"consumeFork",
 	"clearForkFor",
 	"clearForks",
+] as const satisfies ReadonlyArray<keyof BridgeRealm>;
+const GATE_REALM_METHODS = [
 	"setApprovalGateTools",
 	"approvalGateTools",
 ] as const satisfies ReadonlyArray<keyof BridgeRealm>;
+const REQUIRED_REALM_METHODS = [
+	...CORE_REALM_METHODS,
+	...FORK_REALM_METHODS,
+	...GATE_REALM_METHODS,
+] as const satisfies ReadonlyArray<keyof BridgeRealm>;
 
-function isRealm(value: unknown): value is Realm {
-	if (typeof value !== "object" || value === null) return false;
-	if (Reflect.get(value, REALM_BRAND) !== true) return false;
-	if (Reflect.get(value, REALM_VERSION_KEY) !== REALM_VERSION) return false;
+type LegacyRealm = object & {
+	readonly store: SessionStore;
+	readonly streamSimple: BridgeStreamSimple;
+	join(port: SessionPort): Omit<RealmSession, "claim"> & { claim?: (signal: AbortSignal) => void };
+} & Partial<Pick<BridgeRealm, (typeof FORK_REALM_METHODS)[number] | (typeof GATE_REALM_METHODS)[number]>>;
+
+const legacyAdapters = new WeakMap<object, BridgeRealm>();
+
+function hasMethods(value: object, methods: readonly string[]): boolean {
 	const candidate = value as Record<string, unknown>;
-	if (!("store" in candidate)) return false;
-	return REQUIRED_REALM_METHODS.every((method) => typeof candidate[method] === "function");
+	return methods.every((method) => typeof candidate[method] === "function");
 }
 
-function retireLegacyRealm(value: unknown): Promise<void> {
-	if (typeof value !== "object" || value === null || Reflect.get(value, REALM_BRAND) !== true) {
-		return Promise.resolve();
+function isBrandedRealm(value: unknown): value is object {
+	return typeof value === "object" && value !== null && Reflect.get(value, REALM_BRAND) === true;
+}
+
+function isFullRealm(value: unknown): value is BridgeRealm {
+	return isBrandedRealm(value) && "store" in value && hasMethods(value, REQUIRED_REALM_METHODS);
+}
+
+function isCompatibleLegacyRealm(value: unknown): value is LegacyRealm {
+	return isBrandedRealm(value) && "store" in value && hasMethods(value, CORE_REALM_METHODS);
+}
+
+function legacyForkMapFor(legacy: object): Map<string, PendingForkEntry> {
+	let store: unknown = Reflect.get(globalThis, LEGACY_FORKS_KEY);
+	if (!(store instanceof WeakMap)) {
+		store = new WeakMap<object, Map<string, PendingForkEntry>>();
+		Reflect.set(globalThis, LEGACY_FORKS_KEY, store);
 	}
-	const dispose = (value as { dispose?: unknown }).dispose;
-	if (typeof dispose !== "function") return Promise.resolve();
-	try {
-		return Promise.resolve(dispose.call(value)).catch(() => {
-			/* best effort */
-		});
-	} catch {
-		return Promise.resolve();
+	const map = store as WeakMap<object, Map<string, PendingForkEntry>>;
+	let entries = map.get(legacy);
+	if (!entries) {
+		entries = new Map<string, PendingForkEntry>();
+		map.set(legacy, entries);
 	}
+	return entries;
+}
+
+function clearLegacyForkStore(legacy: object): void {
+	const store: unknown = Reflect.get(globalThis, LEGACY_FORKS_KEY);
+	if (store instanceof WeakMap) {
+		(store as WeakMap<object, Map<string, PendingForkEntry>>).delete(legacy);
+	}
+}
+
+function adaptLegacyRealm(legacy: LegacyRealm): BridgeRealm {
+	const cached = legacyAdapters.get(legacy);
+	if (cached) return cached;
+
+	const hasForks = hasMethods(legacy, FORK_REALM_METHODS);
+	const hasGate = hasMethods(legacy, GATE_REALM_METHODS);
+
+	const adapted: BridgeRealm = {
+		get store(): SessionStore {
+			return legacy.store;
+		},
+		streamSimple: (model, context, options) => legacy.streamSimple(model, context, options),
+		join: (port) => {
+			const session = legacy.join(port);
+			if (typeof session.claim === "function") return session as RealmSession;
+			return {
+				attachBridge: (deps, log) => session.attachBridge(deps, log),
+				claim: () => {},
+				leave: () => session.leave(),
+			};
+		},
+		stashFork: (previousSessionFile, entryCount, record) => {
+			if (hasForks && legacy.stashFork) {
+				legacy.stashFork(previousSessionFile, entryCount, record);
+				return;
+			}
+			stashPendingFork(legacyForkMapFor(legacy), previousSessionFile, entryCount, record);
+		},
+		consumeFork: (previousSessionFile, entryCount) => {
+			if (hasForks && legacy.consumeFork) {
+				return legacy.consumeFork(previousSessionFile, entryCount);
+			}
+			return consumePendingFork(legacyForkMapFor(legacy), previousSessionFile, entryCount);
+		},
+		clearForkFor: (previousSessionFile) => {
+			if (hasForks && legacy.clearForkFor) {
+				legacy.clearForkFor(previousSessionFile);
+				return;
+			}
+			legacyForkMapFor(legacy).delete(previousSessionFile);
+		},
+		clearForks: () => {
+			if (hasForks && legacy.clearForks) {
+				legacy.clearForks();
+				return;
+			}
+			legacyForkMapFor(legacy).clear();
+		},
+		setApprovalGateTools: (gateTools) => {
+			if (hasGate && legacy.setApprovalGateTools) legacy.setApprovalGateTools(gateTools);
+		},
+		approvalGateTools: () => {
+			// Legacy pre-gateTools listeners only enforce "changes" on POST /approval.
+			if (hasGate && legacy.approvalGateTools) return legacy.approvalGateTools();
+			return "changes";
+		},
+	};
+	legacyAdapters.set(legacy, adapted);
+	return adapted;
 }
 
 /** This realm's bridge runtime, created on first use. */
 export function bridgeRealm(): BridgeRealm {
 	const existing: unknown = Reflect.get(globalThis, REALM_KEY);
-	if (isRealm(existing)) return existing;
-	const realm = new Realm(retireLegacyRealm(existing));
+	if (isFullRealm(existing)) return existing;
+	if (isCompatibleLegacyRealm(existing)) return adaptLegacyRealm(existing);
+	if (isBrandedRealm(existing)) {
+		throw new Error(
+			"Antigravity bridge: incompatible realm already active in this process; restart pi to finish upgrading",
+		);
+	}
+	const realm = new Realm();
 	Reflect.set(globalThis, REALM_KEY, realm);
 	return realm;
 }
@@ -432,6 +534,14 @@ export function bridgeRealm(): BridgeRealm {
 export async function __resetRealmForTests(): Promise<void> {
 	const existing: unknown = Reflect.get(globalThis, REALM_KEY);
 	Reflect.deleteProperty(globalThis, REALM_KEY);
-	if (isRealm(existing)) await existing.dispose();
-	else await retireLegacyRealm(existing);
+	if (!isBrandedRealm(existing)) return;
+	clearLegacyForkStore(existing);
+	const dispose = (existing as { dispose?: unknown }).dispose;
+	if (typeof dispose === "function") {
+		try {
+			await dispose.call(existing);
+		} catch {
+			/* best effort */
+		}
+	}
 }

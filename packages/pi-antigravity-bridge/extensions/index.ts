@@ -1643,6 +1643,20 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 						fileLog.log("approval-shadow-collision", { collisions }, "error");
 						return;
 					}
+					const gateTools = cfg.approvals.gateTools;
+					// Latch the coverage the hooks are staged with: the approval server
+					// and AskAntigravity read this value, never live config, so a
+					// mid-session change cannot drift from the staged matcher.
+					realm.setApprovalGateTools(gateTools);
+					if (realm.approvalGateTools() !== gateTools) {
+						// Upgraded over a pre-gateTools realm whose shared MCP listener only
+						// enforces "changes". Fail closed for this session without touching
+						// the shared hooks file so live sibling sessions keep working.
+						const reason = `approvals.gateTools="${gateTools}" requires restarting pi after upgrading pi-antigravity-bridge`;
+						gateUnavailable = reason;
+						fileLog.log("approval-gate-tools-restart-required", { gateTools }, "error");
+						return;
+					}
 					// Script: per-realm file; 0600 because the realm token is
 					// embedded (peer review 2026-09-07). Re-stage idempotently so
 					// a partial failure on an earlier session never leaves the
@@ -1660,11 +1674,6 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 					);
 					// Private per-realm staging (issue #5 isolation): the gate group goes
 					// into the bridge add-dir that ONLY this process's agy receives.
-					const gateTools = cfg.approvals.gateTools;
-					// Latch the coverage the hooks are staged with: the approval server
-					// and AskAntigravity read this value, never live config, so a
-					// mid-session change cannot drift from the staged matcher.
-					realm.setApprovalGateTools(gateTools);
 					const staged = stageGateHooks(bridgeMcpConfigDir(), {
 						port: r.handle.port,
 						token: r.handle.realmToken,
