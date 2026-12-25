@@ -306,3 +306,74 @@ test("stableTag rejects unsafe path characters", () => {
 	assert.throws(() => stageAgyHome({ geminiHome, parentDir, stableTag: "a/b" }));
 	assert.throws(() => stageAgyHome({ geminiHome, parentDir, stableTag: "" }));
 });
+
+test("inheritGeminiSkills: false omits skills and skills.json and prunes stale copies on refresh", () => {
+	const { root, geminiHome, parentDir } = fixture();
+	const realSkills = path.join(root, "real-skills");
+	fs.mkdirSync(realSkills);
+	fs.writeFileSync(path.join(realSkills, "SKILL.md"), "standalone skill");
+	fs.symlinkSync(realSkills, path.join(geminiHome, "config", "skills"));
+	fs.writeFileSync(path.join(geminiHome, "config", "skills.json"), JSON.stringify({ dirs: [] }));
+	fs.writeFileSync(path.join(geminiHome, "config", "config.json"), '{"ok":true}');
+	fs.writeFileSync(path.join(geminiHome, "config", "hooks.json"), '{"hooks":{}}');
+	fs.mkdirSync(path.join(geminiHome, "config", "agents"), { recursive: true });
+	fs.writeFileSync(path.join(geminiHome, "config", "agents", "agent.md"), "agent");
+
+	// First stage with default inheritance so skills and skills.json exist.
+	const first = stageAgyHome({ geminiHome, parentDir, stableTag: "skillsIso" });
+	assert.equal(fs.existsSync(path.join(first, "config", "skills")), true);
+	assert.equal(fs.existsSync(path.join(first, "config", "skills.json")), true);
+
+	// Re-stage with inheritGeminiSkills: false -> pruned while other config stays.
+	const second = stageAgyHome({ geminiHome, parentDir, stableTag: "skillsIso", inheritGeminiSkills: false });
+	assert.equal(second, first);
+	assert.equal(fs.existsSync(path.join(second, "config", "skills")), false);
+	assert.equal(fs.existsSync(path.join(second, "config", "skills.json")), false);
+	assert.equal(fs.existsSync(path.join(second, "config", "config.json")), true);
+	assert.equal(fs.existsSync(path.join(second, "config", "hooks.json")), true);
+	assert.equal(fs.existsSync(path.join(second, "config", "agents", "agent.md")), true);
+	assert.equal(fs.existsSync(path.join(second, "antigravity-cli", "settings.json")), true);
+
+	// Also verify a plain directory (not symlink) is skipped on a fresh stage.
+	fs.rmSync(path.join(geminiHome, "config", "skills"));
+	fs.mkdirSync(path.join(geminiHome, "config", "skills"));
+	fs.writeFileSync(path.join(geminiHome, "config", "skills", "SKILL.md"), "dir skill");
+	const fresh = stageAgyHome({ geminiHome, parentDir, inheritGeminiSkills: false });
+	assert.equal(fs.existsSync(path.join(fresh, "config", "skills")), false);
+	assert.equal(fs.existsSync(path.join(fresh, "config", "skills.json")), false);
+	removeStagedAgyHome(first);
+	removeStagedAgyHome(fresh);
+});
+
+test("inheritGeminiMcp: false ignores foreign and malformed global mcp_config.json while keeping ownBridge", () => {
+	const { geminiHome, parentDir } = fixture();
+	fs.writeFileSync(path.join(geminiHome, "config", "mcp_config.json"), "not valid json {{{");
+
+	const emptyStaged = stageAgyHome({ geminiHome, parentDir, inheritGeminiMcp: false });
+	assert.deepEqual(
+		JSON.parse(fs.readFileSync(path.join(emptyStaged, "config", "mcp_config.json"), "utf8")),
+		{ mcpServers: {} },
+	);
+
+	fs.writeFileSync(path.join(geminiHome, "config", "mcp_config.json"), JSON.stringify({
+		mcpServers: {
+			foreign: { serverUrl: "https://example.test/mcp" },
+			"pi-bridge-99": { serverUrl: "http://127.0.0.1:99/mcp" },
+		},
+	}));
+	const bridgeStaged = stageAgyHome({
+		geminiHome,
+		parentDir,
+		inheritGeminiMcp: false,
+		ownBridge: { pid: 4242, port: 4321, token: "tok", tokenHeader: "x-bridge-token" },
+	});
+	const cfg = JSON.parse(fs.readFileSync(path.join(bridgeStaged, "config", "mcp_config.json"), "utf8")) as {
+		mcpServers: Record<string, { disabled?: boolean; serverUrl?: string }>;
+	};
+	assert.deepEqual(Object.keys(cfg.mcpServers), ["pi-bridge-4242"]);
+	assert.equal(cfg.mcpServers["pi-bridge-4242"]?.disabled, false);
+	assert.equal(cfg.mcpServers["pi-bridge-4242"]?.serverUrl, "http://127.0.0.1:4321/mcp");
+
+	removeStagedAgyHome(emptyStaged);
+	removeStagedAgyHome(bridgeStaged);
+});

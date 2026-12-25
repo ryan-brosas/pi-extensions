@@ -367,11 +367,24 @@ export const CODEMODE_MIXED_NOTE =
 export const ACP_TOOL_NOTE =
 	"[ACP note: the Pi Bridge tools (read, ls, grep, find, edit, write, bash) are in your tool list; call them directly. Your native file tools such as view_file only read brain artifacts and reject real filesystem paths; for any path on the user's machine use the Pi Bridge file tools. For anything that may run longer than a minute use the Pi Bridge bash tool, never native run_command or execute: a silent native command running longer than five minutes is killed and its result is lost. Bridge bash calls are safe over long waits: the bridge answers STILL RUNNING with a callId and polling delivers the result even after many minutes. Keep native commands for short tasks only.]";
 
+/** Replaces TOOL_PRIORITY_NOTE when Pi Fabric owns the model tool surface in
+ *  exclusive mode (full-code / enforce): preserves pi-embedded priority,
+ *  bridge_poll_result, and foreground-turn rules without referencing
+ *  standalone read/bash or absent bridge_tool_info/bridge_call_tool proxies. */
+export const FABRIC_TOOL_PRIORITY_NOTE =
+	"[Tool priority: this conversation runs inside pi, not as a standalone agy session; the user only sees what surfaces in pi. Native interactive tools, for example ask_question, never reach the user unless ACP elicitation is enabled. When a Pi Bridge tool covers the same purpose, always use it over agy's native tools. When a bridge call answers STILL RUNNING with a callId, poll bridge_poll_result before doing other work until it lands; if a poll answer tells you to stop polling and end your turn, obey it and the result will arrive as your next message. Never delegate through native invoke_subagent, run_subagent, or manage_subagents when Pi Fabric or a pi delegation tool is available, because native subagents run inside agy and are invisible to pi. Your turn ends when your reply ends, and pi never waits for agy's own wake-ups: never let a native run_command go to the background (keep WaitMsBeforeAsync at 0) and never use the native schedule tool or timers.]";
+
+/** Appended after the Fabric tool-priority note when Pi Fabric owns the model
+ *  tool surface in exclusive mode (full-code / enforce) and fabric_exec is
+ *  present in the direct MCP catalog. Replaces ACP_TOOL_NOTE and CODEMODE_* notes. */
+export const FABRIC_EXEC_NOTE =
+	`[Pi Fabric full-code mode: fabric_exec is your single Pi tool execution surface. Standalone Pi tools (read, bash, edit, write, grep, find, ls) and captured extensions are not declared individually; invoke them inside fabric_exec programs using the language and runtime surface specified by fabric_exec's live tool description and system guidance (pi.*, extensions.*, mcp.*, and Fabric providers). Batch independent reads, searches, edits, and commands in one fabric_exec program and return a compact summary rather than looking for standalone Pi tools or calling agy native file/shell tools.]`;
+
 export function buildFullPrompt(
 	systemPrompt: string | undefined,
 	digest: string,
 	prompt: string,
-	options?: { codemodeOnly?: boolean; codemodeMixed?: boolean; acpToolsDirect?: boolean; lean?: boolean; sysPromptUpdate?: boolean; userAppend?: string; elicitation?: boolean },
+	options?: { codemodeOnly?: boolean; codemodeMixed?: boolean; acpToolsDirect?: boolean; fabricExclusive?: boolean; fabricExecDirect?: boolean; lean?: boolean; sysPromptUpdate?: boolean; userAppend?: string; elicitation?: boolean },
 ): string {
 	const parts: string[] = [];
 	if (systemPrompt) {
@@ -395,13 +408,17 @@ export function buildFullPrompt(
  *  staged agent file (which concatenates the notes without buildFullPrompt).
  *  Lean sessions ship NO notes: every note asserts a typed per-tool surface
  *  a lean agent never has; the staged lean agent body is the protocol. */
-function toolNotes(options?: { codemodeOnly?: boolean; codemodeMixed?: boolean; acpToolsDirect?: boolean; lean?: boolean; elicitation?: boolean }): string {
+function toolNotes(options?: { codemodeOnly?: boolean; codemodeMixed?: boolean; acpToolsDirect?: boolean; fabricExclusive?: boolean; fabricExecDirect?: boolean; lean?: boolean; elicitation?: boolean }): string {
 	if (options?.lean) return "";
-	const parts = [TOOL_PRIORITY_NOTE];
+	const parts = [options?.fabricExclusive ? FABRIC_TOOL_PRIORITY_NOTE : TOOL_PRIORITY_NOTE];
 	if (options?.elicitation) parts.push(ELICITATION_NOTE);
-	if (options?.acpToolsDirect) parts.push(ACP_TOOL_NOTE);
-	if (options?.codemodeMixed) parts.push(CODEMODE_MIXED_NOTE);
-	if (options?.codemodeOnly) parts.push(CODEMODE_NOTE);
+	if (options?.fabricExclusive) {
+		if (options.fabricExecDirect !== false) parts.push(FABRIC_EXEC_NOTE);
+	} else {
+		if (options?.acpToolsDirect) parts.push(ACP_TOOL_NOTE);
+		if (options?.codemodeMixed) parts.push(CODEMODE_MIXED_NOTE);
+		if (options?.codemodeOnly) parts.push(CODEMODE_NOTE);
+	}
 	return parts.join("\n\n");
 }
 
@@ -846,6 +863,10 @@ export interface StreamSimpleDeps {
 	 *  fall back to hasActiveTool or "the configured mode is
 	 *  authoritative". */
 	catalogHasTool?: (name: string) => boolean;
+	/** True when Pi Fabric exclusive placement owns the bridged catalog. */
+	isFabricExclusive?: () => boolean;
+	/** True when fabric_exec survived bridge filtering into the direct catalog. */
+	hasFabricExecDirect?: () => boolean;
 	/** Per-provider handoff runtime: the mode each session key's last
 	 *  dispatched turn used (continuations must settle under the same
 	 *  contract as the parked turn) and consecutive warm-session rebuild
@@ -920,7 +941,7 @@ export const DELEGATION_ESCALATE_MS = 120_000;
  *  elsewhere in a name keep the fast ack). Human-gated tools
  *  (ask_user_question) deliberately stay on the fast ack: their poll path is
  *  load-bearing for permission flows. */
-const DELEGATION_NAME_RE = /subagent|delegate|^agent(_|$)/i;
+const DELEGATION_NAME_RE = /subagent|delegate|^agent(_|$)|^fabric_exec$/i;
 
 /** Per-call escalation threshold. Config can add extra long-running names
  *  (escalateLongTools). */
@@ -1825,6 +1846,10 @@ export interface DriverDeps {
 	 *  Prompt notes must match the catalog the engine actually got; omitted
 	 *  in tests, which fall back to hasActiveTool or "authoritative". */
 	catalogHasTool?: (name: string) => boolean;
+	/** True when Pi Fabric exclusive placement owns the bridged catalog. */
+	isFabricExclusive?: () => boolean;
+	/** True when fabric_exec survived bridge filtering into the direct catalog. */
+	hasFabricExecDirect?: () => boolean;
 	/** Per-provider handoff runtime (see StreamSimpleDeps). */
 	handoffRuntime?: {
 		mode: Map<string, "digest" | "sync">;
@@ -2339,6 +2364,22 @@ async function runTurnDriver(
 		acpBashActive = true;
 	}
 	const acpToolsDirect = deps.engine === "acp" && config.bridgeTools === "all" && acpBashActive;
+	let fabricExclusive = false;
+	let fabricExecDirect = true;
+	if (config.bridgeTools !== "none" && deps.isFabricExclusive) {
+		try {
+			fabricExclusive = deps.isFabricExclusive();
+		} catch {
+			fabricExclusive = false;
+		}
+	}
+	if (fabricExclusive && deps.hasFabricExecDirect) {
+		try {
+			fabricExecDirect = deps.hasFabricExecDirect();
+		} catch {
+			fabricExecDirect = false;
+		}
+	}
 	// Lean agent mode: notes suppressed (see toolNotes); latched at factory
 	// time because the spawned process only saw the flag at spawn.
 	const lean = deps.leanAgent === true;
@@ -2559,7 +2600,7 @@ async function runTurnDriver(
 				: null;
 			if (!fbSys && !freshDigest?.text) return undefined;
 			return {
-				prompt: buildFullPrompt(fbSys, "", deliveredPrompt, { codemodeOnly: codemodeNote, codemodeMixed: codemodeMixedNote, acpToolsDirect, lean, userAppend: userAppend.text, elicitation: config.acp.elicitation }) + stageImageNote(imgs),
+				prompt: buildFullPrompt(fbSys, "", deliveredPrompt, { codemodeOnly: codemodeNote, codemodeMixed: codemodeMixedNote, acpToolsDirect, fabricExclusive, fabricExecDirect, lean, userAppend: userAppend.text, elicitation: config.acp.elicitation }) + stageImageNote(imgs),
 				contextBlock: freshDigest?.text
 					? {
 							uri: `urn:pi-bridge:context-digest/fresh/${messageCount}`,
@@ -2623,7 +2664,7 @@ async function runTurnDriver(
 			let syncInput: ReturnType<AcpHistorySync["inputFor"]> | undefined;
 			try {
 				syncInput = turn.inputFor({
-					prompt: buildFullPrompt(sys, "", userPrompt ?? "", { codemodeOnly: codemodeNote, codemodeMixed: codemodeMixedNote, acpToolsDirect, lean, userAppend: userAppend.text, sysPromptUpdate: sysPlan.ship === "update", elicitation: config.acp.elicitation }) + stageImageNote(syncImages),
+					prompt: buildFullPrompt(sys, "", userPrompt ?? "", { codemodeOnly: codemodeNote, codemodeMixed: codemodeMixedNote, acpToolsDirect, fabricExclusive, fabricExecDirect, lean, userAppend: userAppend.text, sysPromptUpdate: sysPlan.ship === "update", elicitation: config.acp.elicitation }) + stageImageNote(syncImages),
 					images: syncImages,
 				});
 			} catch (err) {
@@ -2684,7 +2725,7 @@ async function runTurnDriver(
 							try {
 								const fresh = turn.loadFailed({
 									prompt:
-										buildFullPrompt(config.systemPrompt ? getCurrentSystemPrompt(context.messages) || undefined : undefined, "", userPrompt ?? "", { codemodeOnly: codemodeNote, codemodeMixed: codemodeMixedNote, acpToolsDirect, lean, userAppend: userAppend.text, elicitation: config.acp.elicitation }) +
+										buildFullPrompt(config.systemPrompt ? getCurrentSystemPrompt(context.messages) || undefined : undefined, "", userPrompt ?? "", { codemodeOnly: codemodeNote, codemodeMixed: codemodeMixedNote, acpToolsDirect, fabricExclusive, fabricExecDirect, lean, userAppend: userAppend.text, elicitation: config.acp.elicitation }) +
 										stageImageNote(syncImages),
 									images: syncImages,
 								});
@@ -2840,7 +2881,7 @@ async function runTurnDriver(
 				const stagedBody = [
 					SYSTEM_PROMPT_PREAMBLE,
 					rawSysPrompt,
-					toolNotes({ codemodeOnly: codemodeNote, codemodeMixed: codemodeMixedNote, acpToolsDirect, lean }),
+					toolNotes({ codemodeOnly: codemodeNote, codemodeMixed: codemodeMixedNote, acpToolsDirect, fabricExclusive, fabricExecDirect, lean }),
 					...(userAppend.text ? [userAppend.text] : []),
 				].join("\n\n");
 				const stagedName = stageSyspromptAgent(stagedBody);
@@ -2895,6 +2936,8 @@ async function runTurnDriver(
 						codemodeOnly: codemodeNote,
 						codemodeMixed: codemodeMixedNote,
 						acpToolsDirect,
+						fabricExclusive,
+						fabricExecDirect,
 						lean,
 						userAppend: userAppend.text,
 						elicitation: config.acp.elicitation,
@@ -3540,6 +3583,8 @@ export function createStreamSimple(
 				handoffRuntime,
 				hasActiveTool: deps.hasActiveTool,
 				catalogHasTool: deps.catalogHasTool,
+				isFabricExclusive: deps.isFabricExclusive,
+				hasFabricExecDirect: deps.hasFabricExecDirect,
 				// Record the engine of the driver that will ACTUALLY run: if the
 				// ACP driver is absent, the config switch falls back to stream,
 				// and keying the session as @acp would store a stream

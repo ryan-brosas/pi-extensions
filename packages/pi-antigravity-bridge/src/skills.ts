@@ -25,15 +25,21 @@ export interface SkillLite {
 /** Parse `name:` / `description:` out of SKILL.md frontmatter. Deliberately
  *  line-based, not YAML: multi-line block scalars (`description: >-`) keep
  *  only their first line. */
-function parseFrontmatter(raw: string): { name?: string; description?: string } {
+function parseFrontmatter(raw: string): { name?: string; description?: string; disableModelInvocation?: boolean } {
 	const m = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
 	if (!m) return {};
-	const out: { name?: string; description?: string } = {};
+	const out: { name?: string; description?: string; disableModelInvocation?: boolean } = {};
 	for (const line of m[1].split(/\r?\n/)) {
 		const name = line.match(/^name:\s*(.+)$/);
 		if (name && !out.name) out.name = name[1].trim();
 		const desc = line.match(/^description:\s*(.+)$/);
 		if (desc && !out.description) out.description = desc[1].trim();
+		const disabled = line.match(/^disable-model-invocation:\s*(.+)$/);
+		if (disabled && out.disableModelInvocation === undefined) {
+			const normalized = disabled[1].replace(/\s+#.*$/, "").trim().replace(/^["']|["']$/g, "").toLowerCase();
+			if (normalized === "true") out.disableModelInvocation = true;
+			else if (normalized === "false") out.disableModelInvocation = false;
+		}
 	}
 	return out;
 }
@@ -106,6 +112,7 @@ function readSkillFile(file: string, fallbackName: string): SkillLite | null {
 		return null;
 	}
 	const fm = parseFrontmatter(raw);
+	if (fm.disableModelInvocation === true) return null;
 	const description = (fm.description ?? "").trim();
 	// pi does not load skills without a description.
 	if (!description) return null;

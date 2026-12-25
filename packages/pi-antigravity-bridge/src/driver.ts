@@ -472,7 +472,8 @@ export class StreamDriver implements TurnDriver {
 		// the approval gate is on, .agents/hooks.json (gate staging). Only this
 		// session's agy ever gets it: standalone IDE/CLI sessions in the
 		// workspace must never load our gate (issue #5 isolation).
-		if (bridgeMcpConfigExists() || gateHooksStaged()) args.push("--add-dir", bridgeMcpConfigDir());
+		const gateStaged = gateHooksStaged();
+		if (bridgeMcpConfigExists() || gateStaged) args.push("--add-dir", bridgeMcpConfigDir());
 		args.push("--model", request.model);
 		if (request.effort) args.push("--effort", request.effort);
 		args.push("--mode", request.mode);
@@ -492,12 +493,18 @@ export class StreamDriver implements TurnDriver {
 		// the driver ignoring it made the --gemini_dir probe test a different
 		// binary than the one that actually spawns (issue #14 review round 3).
 		const bin = process.env.AGY_BIN || "agy";
+		const childEnv: NodeJS.ProcessEnv = { ...process.env };
+		if (gateStaged) {
+			childEnv.PI_ANTIGRAVITY_BRIDGE_GATE_ACTIVE = "1";
+		} else {
+			delete childEnv.PI_ANTIGRAVITY_BRIDGE_GATE_ACTIVE;
+		}
 		const child = spawn(bin, args, {
 			cwd: request.cwd,
 			stdio: ["pipe", "pipe", "pipe"],
 			detached: process.platform !== "win32",
 			windowsHide: true,
-			env: withLoopbackNoProxy(process.env),
+			env: withLoopbackNoProxy(childEnv),
 		});
 		this.#child = child;
 		// Kept past #killChild: close() must wait on THIS pid even after the

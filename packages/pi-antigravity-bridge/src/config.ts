@@ -180,6 +180,16 @@ export interface AgyConfig {
 	 *  an already-running watch's wake. Env AGY_BACKGROUND_WATCH wins over
 	 *  the file. */
 	backgroundWatch: boolean;
+	/** Inherit ~/.gemini/config/skills and ~/.gemini/config/skills.json into
+	 *  staged isolated homes. Default ON. Turn OFF to prevent standalone Gemini
+	 *  skills from conflicting with Pi's activate_skill catalog. Env
+	 *  AGY_INHERIT_GEMINI_SKILLS wins over the file. */
+	inheritGeminiSkills: boolean;
+	/** Inherit foreign MCP servers from ~/.gemini/config/mcp_config.json into
+	 *  staged isolated homes. Default ON. Turn OFF so only this session's
+	 *  pi-bridge MCP server is exposed inside Pi. Env AGY_INHERIT_GEMINI_MCP
+	 *  wins over the file. */
+	inheritGeminiMcp: boolean;
 	/** Set after the one-time notice about a leftover legacy invokeTool patch
 	 *  on the installed pi. The notice never repeats; /agy patch-cleanup is
 	 *  always available. */
@@ -304,6 +314,8 @@ const DEFAULTS: AgyConfig = {
 	askTool: true,
 	webTools: false,
 	backgroundWatch: true,
+	inheritGeminiSkills: true,
+	inheritGeminiMcp: true,
 	bridgeTools: "all",
 	pollHandoffAfter: DEFAULT_POLL_HANDOFF_AFTER,
 	escalateLongToolsMs: DEFAULT_ESCALATE_LONG_TOOLS_MS,
@@ -580,6 +592,26 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 		})()
 		: parseBoolish(file.backgroundWatch, "backgroundWatch", DEFAULTS.backgroundWatch, parseWarnings);
 
+	const envInheritGeminiSkills = process.env.AGY_INHERIT_GEMINI_SKILLS;
+	const inheritGeminiSkills = envInheritGeminiSkills !== undefined
+		? (() => {
+			const v = parseBoolishLiteral(envInheritGeminiSkills);
+			if (v !== undefined) return v;
+			parseWarnings.push(`AGY_INHERIT_GEMINI_SKILLS: ${JSON.stringify(envInheritGeminiSkills)} is not a recognized boolean (true/false, on/off, 1/0); using default ${DEFAULTS.inheritGeminiSkills}`);
+			return DEFAULTS.inheritGeminiSkills;
+		})()
+		: parseBoolish(file.inheritGeminiSkills, "inheritGeminiSkills", DEFAULTS.inheritGeminiSkills, parseWarnings);
+
+	const envInheritGeminiMcp = process.env.AGY_INHERIT_GEMINI_MCP;
+	const inheritGeminiMcp = envInheritGeminiMcp !== undefined
+		? (() => {
+			const v = parseBoolishLiteral(envInheritGeminiMcp);
+			if (v !== undefined) return v;
+			parseWarnings.push(`AGY_INHERIT_GEMINI_MCP: ${JSON.stringify(envInheritGeminiMcp)} is not a recognized boolean (true/false, on/off, 1/0); using default ${DEFAULTS.inheritGeminiMcp}`);
+			return DEFAULTS.inheritGeminiMcp;
+		})()
+		: parseBoolish(file.inheritGeminiMcp, "inheritGeminiMcp", DEFAULTS.inheritGeminiMcp, parseWarnings);
+
 	const bridgeRaw = String(process.env.AGY_BRIDGE_TOOLS ?? file.bridgeTools ?? DEFAULTS.bridgeTools).toLowerCase();
 	const bridgeTools: BridgeTools =
 		bridgeRaw === "none" || bridgeRaw === "all" || bridgeRaw === "mcp" || bridgeRaw === "codemode"
@@ -748,6 +780,8 @@ export function loadConfig(configFile: string = configPath()): AgyConfig {
 		askTool,
 		webTools,
 		backgroundWatch,
+		inheritGeminiSkills,
+		inheritGeminiMcp,
 		bridgeTools,
 		escalateLongTools,
 		pollHandoffAfter,

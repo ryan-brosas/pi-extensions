@@ -19,6 +19,8 @@ function withoutAgyEnvs(run: () => void): void {
 		"AGY_ASK_TOOL",
 		"AGY_WEB_TOOLS",
 		"AGY_BACKGROUND_WATCH",
+		"AGY_INHERIT_GEMINI_SKILLS",
+		"AGY_INHERIT_GEMINI_MCP",
 		"AGY_DIGEST",
 		"AGY_SYSTEM_PROMPT",
 		"AGY_SKIP_PERMISSIONS",
@@ -737,5 +739,53 @@ test("config: handoff mode defaults to digest, env and file opt into sync, junk 
 		});
 	} finally {
 		fs.rmSync(p, { force: true });
+	}
+});
+
+test("config: inheritGeminiSkills and inheritGeminiMcp default true, round-trip, and honor env without persisting", () => {
+	const p = tmpConfig();
+	try {
+		withoutAgyEnvs(() => {
+			const c = loadConfig(p);
+			assert.equal(c.inheritGeminiSkills, true);
+			assert.equal(c.inheritGeminiMcp, true);
+
+			saveConfig({ inheritGeminiSkills: false, inheritGeminiMcp: false }, p);
+			assert.equal(loadConfig(p).inheritGeminiSkills, false);
+			assert.equal(loadConfig(p).inheritGeminiMcp, false);
+
+			// Unrelated save must not clobber persisted isolation flags.
+			saveConfig({ bridgeTools: "mcp" }, p);
+			assert.equal(loadConfig(p).inheritGeminiSkills, false);
+			assert.equal(loadConfig(p).inheritGeminiMcp, false);
+
+			// Env overrides in both directions without being persisted by saveConfig.
+			process.env.AGY_INHERIT_GEMINI_SKILLS = "true";
+			process.env.AGY_INHERIT_GEMINI_MCP = "1";
+			assert.equal(loadConfig(p).inheritGeminiSkills, true);
+			assert.equal(loadConfig(p).inheritGeminiMcp, true);
+
+			saveConfig({ bridgeTools: "all" }, p);
+			delete process.env.AGY_INHERIT_GEMINI_SKILLS;
+			delete process.env.AGY_INHERIT_GEMINI_MCP;
+			assert.equal(loadConfig(p).inheritGeminiSkills, false);
+			assert.equal(loadConfig(p).inheritGeminiMcp, false);
+
+			saveConfig({ inheritGeminiSkills: true, inheritGeminiMcp: true }, p);
+			process.env.AGY_INHERIT_GEMINI_SKILLS = "off";
+			process.env.AGY_INHERIT_GEMINI_MCP = "0";
+			assert.equal(loadConfig(p).inheritGeminiSkills, false);
+			assert.equal(loadConfig(p).inheritGeminiMcp, false);
+
+			process.env.AGY_INHERIT_GEMINI_SKILLS = "maybe";
+			process.env.AGY_INHERIT_GEMINI_MCP = "nope";
+			const warned = loadConfig(p);
+			assert.equal(warned.inheritGeminiSkills, true);
+			assert.equal(warned.inheritGeminiMcp, true);
+			assert.ok((warned.parseWarnings ?? []).some((w) => w.includes("AGY_INHERIT_GEMINI_SKILLS")));
+			assert.ok((warned.parseWarnings ?? []).some((w) => w.includes("AGY_INHERIT_GEMINI_MCP")));
+		});
+	} finally {
+		fs.rmSync(path.dirname(p), { recursive: true, force: true });
 	}
 });

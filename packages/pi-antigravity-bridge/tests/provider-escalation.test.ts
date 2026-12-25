@@ -645,3 +645,8 @@ test("bridge images: engine gate forwards pixels on acp", async () => {
 		{ type: "text", text: "Read image file [image/png]" },
 	]);
 });
+
+test("escalation: fabric_exec receives the 120s DELEGATION_ESCALATE_MS synchronous window", () => {
+	assert.equal(defaultEscalateAfterMs("fabric_exec"), DELEGATION_ESCALATE_MS);
+	assert.equal(defaultEscalateAfterMs("read"), ESCALATE_AFTER_MS);
+});

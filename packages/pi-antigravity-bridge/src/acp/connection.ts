@@ -17,12 +17,13 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { frameCarriesUsage } from "./events.js";
+import { frameCarriesUsage, mapUpdate } from "./events.js";
 import { buildPromptBlocks } from "./frame-pack.js";
 import type { AgyUsage } from "../driver-types.js";
 import { redactText } from "../redact.js";
 import { JsonRpcResponseError, JsonRpcSession, JsonRpcTimeoutError } from "./jsonrpc.js";
-import { mergeGateGroupIntoAcpHome } from "../approval-hook.js";
+import { gateHooksStaged, isBridgeOwnMcpCall, mergeGateGroupIntoAcpHome } from "../approval-hook.js";
+import { bridgeMcpConfigDir } from "../mcp-server.js";
 import { stageLeanAgentInHome } from "../lean-agent.js";
 import { removeStagedAgyHome, stageAgyHome } from "./home.js";
 import { withLoopbackNoProxy } from "../proxy-env.js";
@@ -72,7 +73,7 @@ export interface AcpConnectionOptions {
 	bin: string;
 	binArgs?: string[];
 	/** Native agy only: filter per-pid bridges out of inherited global MCP. */
-	isolateHome?: boolean | { geminiHome?: string; parentDir?: string; stableTag?: string; keepOnExit?: boolean; shouldKeepHome?: () => boolean };
+	isolateHome?: boolean | { geminiHome?: string; parentDir?: string; stableTag?: string; keepOnExit?: boolean; shouldKeepHome?: () => boolean; inheritGeminiSkills?: boolean; inheritGeminiMcp?: boolean };
 	/** Lean agent mode: stage this agent file into the isolated home and run
 	 *  agy with `--agent <name>`. Undefined = off (the default agent). The
 	 *  file must exist before spawn (an unknown --agent makes session/new
@@ -133,21 +134,65 @@ export interface AcpPermissionRequest {
 	toolCall?: {
 		toolCallId?: string;
 		kind?: string;
+		name?: string;
 		title?: string;
 		rawInput?: unknown;
 		locations?: unknown;
+		_meta?: unknown;
 	};
 }
 
 export type AcpPermissionHandler = (req: AcpPermissionRequest) => Promise<string | null | undefined>;
 
+const BRIDGE_SERVER_RE = /^pi-bridge(?:-\d+)?$/;
+
+function hasAddDir(args: readonly string[], dir: string): boolean {
+	for (let i = 0; i < args.length - 1; i++) {
+		if (args[i] === "--add-dir" && args[i + 1] === dir) return true;
+	}
+	return false;
+}
+
+function metaMcpServer(meta: unknown): string | undefined {
+	if (!meta || typeof meta !== "object" || Array.isArray(meta)) return undefined;
+	const mcp = (meta as Record<string, unknown>).mcp;
+	if (!mcp || typeof mcp !== "object" || Array.isArray(mcp)) return undefined;
+	const server = (mcp as Record<string, unknown>).server;
+	return typeof server === "string" ? server : undefined;
+}
+
+/** True when a session/request_permission payload targets this bridge's own
+ *  MCP server (pi tools already gated inside pi's loop). Never inspects
+ *  free-text `title` so native tools echoing user input cannot spoof it. */
+export function isBridgeOwnPermissionRequest(
+	params: AcpPermissionRequest | undefined,
+	trackedServer?: string,
+): boolean {
+	if (typeof trackedServer === "string" && BRIDGE_SERVER_RE.test(trackedServer)) return true;
+	const tc = params?.toolCall;
+	if (!tc || typeof tc !== "object") return false;
+	const metaServer = metaMcpServer(tc._meta);
+	if (metaServer !== undefined && BRIDGE_SERVER_RE.test(metaServer)) return true;
+	if (typeof tc.name === "string") {
+		const rawArgs =
+			tc.rawInput && typeof tc.rawInput === "object" && !Array.isArray(tc.rawInput)
+				? (tc.rawInput as Record<string, unknown>)
+				: {};
+		return isBridgeOwnMcpCall(tc.name, rawArgs);
+	}
+	return false;
+}
+
 /** Tool identity of a permission request for the log: kind, redacted title,
- *  toolCallId and field names only (no raw input, so no file contents). */
+ *  name, mcpServer, toolCallId and field names only (no raw input, so no file contents). */
 function permissionToolIdentity(params: AcpPermissionRequest | undefined): Record<string, string | string[]> {
 	const tc = params?.toolCall;
 	const out: Record<string, string | string[]> = {};
 	if (tc && typeof tc === "object") out.fields = Object.keys(tc);
 	if (typeof tc?.kind === "string") out.kind = tc.kind;
+	if (typeof tc?.name === "string") out.name = redactText(tc.name).slice(0, 200);
+	const server = metaMcpServer(tc?._meta);
+	if (server !== undefined) out.mcpServer = redactText(server).slice(0, 200);
 	if (typeof tc?.title === "string") out.title = redactText(tc.title).slice(0, 200);
 	if (typeof tc?.toolCallId === "string") out.toolCallId = tc.toolCallId;
 	return out;
@@ -210,6 +255,8 @@ export class AcpConnection {
 	/** allow_always / reject_always answers, keyed by toolCall kind|title|input
 	 *  digest for the life of this connection: identical requests skip the dialog. */
 	#permissionMemory = new Map<string, string>();
+	/** toolCallId → mcpServer learned from live session/update tool_call frames. */
+	#toolCallMcpServers = new Map<string, string>();
 
 	constructor(opts: AcpConnectionOptions) {
 		this.#opts = opts;
@@ -295,6 +342,21 @@ export class AcpConnection {
 			}
 			args.push("--gemini-dir", this.#stagedHome);
 		}
+		// agy 1.6.4 ignores <HOME>/.gemini/config/hooks.json for BeforeTool hooks
+		// and executes them from <workspace>/.agents/hooks.json or --add-dir;
+		// pass bridgeMcpConfigDir() while keeping mergeGateGroupIntoAcpHome()
+		// above for agy 1.5.x compatibility.
+		const gateStaged = gateHooksStaged();
+		if (gateStaged) {
+			const gateDir = bridgeMcpConfigDir();
+			if (!hasAddDir(args, gateDir)) args.push("--add-dir", gateDir);
+		}
+		const childEnv: NodeJS.ProcessEnv = { ...process.env, ...this.#opts.extraEnv };
+		if (gateStaged) {
+			childEnv.PI_ANTIGRAVITY_BRIDGE_GATE_ACTIVE = "1";
+		} else {
+			delete childEnv.PI_ANTIGRAVITY_BRIDGE_GATE_ACTIVE;
+		}
 		let child: ChildProcess;
 		try {
 			child = spawn(this.#opts.bin, args, {
@@ -302,7 +364,7 @@ export class AcpConnection {
 				stdio: ["pipe", "pipe", "pipe"],
 				detached: process.platform !== "win32",
 				windowsHide: true,
-				env: withLoopbackNoProxy({ ...process.env, ...this.#opts.extraEnv }),
+				env: withLoopbackNoProxy(childEnv),
 			});
 		} catch (err) {
 			this.#releaseHome();
@@ -628,6 +690,12 @@ export class AcpConnection {
 			this.#opts.log("permission", { optionId: chosen, policy, tool: permissionToolIdentity(params) });
 			return Promise.resolve({ outcome: { outcome: "selected", optionId: chosen } });
 		}
+		const tcId = typeof params?.toolCall?.toolCallId === "string" ? params.toolCall.toolCallId : undefined;
+		const trackedServer = tcId ? this.#toolCallMcpServers.get(tcId) : undefined;
+		if (isBridgeOwnPermissionRequest(params, trackedServer) && allow?.optionId !== undefined) {
+			this.#opts.log("permission", { optionId: allow.optionId, policy: "pi-bridge-auto", tool: permissionToolIdentity(params) });
+			return Promise.resolve({ outcome: { outcome: "selected", optionId: allow.optionId } });
+		}
 		const handler = this.#opts.onPermissionRequest;
 		if (!handler) {
 			this.#opts.log("permission", { optionId: denyId, policy, tool: permissionToolIdentity(params) });
@@ -752,6 +820,12 @@ export class AcpConnection {
 				if (this.#replayUpdates && sessionId === this.#updateSessionId) this.#replayUpdates(p.update);
 				return; // load replay: history, not live text
 			}
+			const mapped = mapUpdate(p.update);
+			if (mapped?.kind === "tool_start" && mapped.mcpServer) {
+				this.#toolCallMcpServers.set(mapped.toolCallId, mapped.mcpServer);
+			} else if (mapped?.kind === "tool_done" || mapped?.kind === "tool_error") {
+				this.#toolCallMcpServers.delete(mapped.toolCallId);
+			}
 			this.#opts.onUpdate(sessionId, p.update);
 			return;
 		}
@@ -843,6 +917,7 @@ export class AcpConnection {
 		const elicit = [...this.#elicitationPending];
 		this.#elicitationPending.clear();
 		for (const cancel of elicit) cancel();
+		this.#toolCallMcpServers.clear();
 		this.abortAll(`connection exited: ${reason || "process gone"}`);
 		this.#releaseHome();
 		this.#opts.onExit({ code, signal, stderrTail: redactText(this.#stderrTail) });

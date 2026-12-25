@@ -621,3 +621,124 @@ it("parseBridgeCallRequest normalizes target tool aliases and reports missing ke
 		args: { file_path: "/a", old: "x" },
 	});
 });
+
+describe("Pi Fabric exclusive tool placement", () => {
+	const fabricTools = [
+		{ name: "fabric_exec", description: "Execute TypeScript via Fabric.", parameters: { type: "object", properties: { code: { type: "string" } }, required: ["code"] }, sourceInfo: { source: "pi-fabric" } },
+		{ name: "read", description: "Read files.", sourceInfo: { source: "builtin", path: "builtin:read" } },
+		{ name: "bash", description: "Run shell.", sourceInfo: { source: "builtin", path: "builtin:bash" } },
+		{ name: "web_search", description: "Search web.", sourceInfo: { source: "pi-web-search" } },
+		{ name: "foreground_tool", description: "Explicit model tool.", sourceInfo: { source: "my-ext" } },
+	];
+
+	it("projects only model-placed tools directly with alwaysLoad and hides core/program tools", () => {
+		const split = bridgeCatalogSplit(fabricTools, {
+			mode: "all",
+			lean: false,
+			fabricPlacement: {
+				version: 1,
+				mode: "full-code",
+				tools: {
+					fabric_exec: "model",
+					foreground_tool: "model",
+					read: "program",
+					bash: "program",
+					web_search: "program",
+				},
+			},
+		});
+		expect(split.fabricExclusive).toBe(true);
+		expect(split.directDefs.map((t) => t.name)).toEqual(["fabric_exec", "foreground_tool"]);
+		expect(split.directDefs.every((t) => t._meta["antigravity/alwaysLoad"] === true)).toBe(true);
+		expect(split.proxiedForInfo).toEqual([]);
+	});
+
+	it("handles enforce mode and respects bridgeTools: none", () => {
+		const enforcePlacement = {
+			version: 1 as const,
+			mode: "enforce" as const,
+			tools: { fabric_exec: "model" as const, read: "program" as const, bash: "unavailable" as const },
+		};
+		const enforceSplit = bridgeCatalogSplit(fabricTools, { mode: "all", lean: false, fabricPlacement: enforcePlacement });
+		expect(enforceSplit.fabricExclusive).toBe(true);
+		expect(enforceSplit.directDefs.map((t) => t.name)).toEqual(["fabric_exec"]);
+		expect(enforceSplit.proxiedForInfo).toEqual([]);
+
+		const noneSplit = bridgeCatalogSplit(fabricTools, { mode: "none", lean: false, fabricPlacement: enforcePlacement });
+		expect(noneSplit.fabricExclusive).toBe(false);
+		expect(noneSplit.directDefs).toEqual([]);
+		expect(noneSplit.proxiedForInfo).toEqual([]);
+	});
+
+	it("falls back cleanly when Fabric is absent or non-exclusive (orchestration)", () => {
+		const absent = bridgeCatalogSplit(fabricTools, { mode: "all", lean: false, fabricPlacement: null });
+		expect(absent.fabricExclusive).toBe(false);
+		expect(absent.directDefs.map((t) => t.name)).toEqual(["bash", "read"]);
+		expect(absent.proxiedForInfo.map((t) => t.name)).toEqual(["fabric_exec", "web_search", "foreground_tool"]);
+
+		const orch = bridgeCatalogSplit(fabricTools, {
+			mode: "all",
+			lean: false,
+			fabricPlacement: {
+				version: 1,
+				mode: "orchestration",
+				tools: { fabric_exec: "model", read: "model", bash: "model", web_search: "model" },
+			},
+		});
+		expect(orch.fabricExclusive).toBe(false);
+		expect(orch.directDefs.map((t) => t.name)).toEqual(["bash", "read"]);
+	});
+
+	it("stays fail-closed in exclusive mode even when fabric_exec is filtered out or bridgeTools is mcp", () => {
+		const exclusivePlacement = {
+			version: 1 as const,
+			mode: "full-code" as const,
+			tools: {
+				fabric_exec: "model" as const,
+				read: "program" as const,
+				bash: "program" as const,
+				web_search: "program" as const,
+			},
+		};
+		const withoutFabric = fabricTools.filter((t) => t.name !== "fabric_exec");
+		const hiddenSplit = bridgeCatalogSplit(withoutFabric, {
+			mode: "all",
+			lean: false,
+			fabricPlacement: exclusivePlacement,
+		});
+		expect(hiddenSplit.fabricExclusive).toBe(true);
+		expect(hiddenSplit.directDefs).toEqual([]);
+		expect(hiddenSplit.proxiedForInfo).toEqual([]);
+
+		const mcpSplit = bridgeCatalogSplit(withoutFabric, {
+			mode: "mcp",
+			lean: false,
+			fabricPlacement: exclusivePlacement,
+		});
+		expect(mcpSplit.fabricExclusive).toBe(true);
+		expect(mcpSplit.directDefs).toEqual([]);
+		expect(mcpSplit.proxiedForInfo).toEqual([]);
+	});
+
+	it("preserves bridge_tool_info discovery strictly over model-placed tools for lean exclusive agents", () => {
+		const exclusivePlacement = {
+			version: 1 as const,
+			mode: "full-code" as const,
+			tools: {
+				fabric_exec: "model" as const,
+				foreground_tool: "model" as const,
+				read: "program" as const,
+				bash: "program" as const,
+				web_search: "program" as const,
+			},
+		};
+		const leanSplit = bridgeCatalogSplit(fabricTools, {
+			mode: "all",
+			lean: true,
+			fabricPlacement: exclusivePlacement,
+		});
+		expect(leanSplit.fabricExclusive).toBe(true);
+		expect(leanSplit.directDefs.map((t) => t.name)).toEqual(["fabric_exec", "foreground_tool"]);
+		expect(leanSplit.proxiedForInfo.map((t) => t.name)).toEqual(["fabric_exec", "foreground_tool"]);
+	});
+});

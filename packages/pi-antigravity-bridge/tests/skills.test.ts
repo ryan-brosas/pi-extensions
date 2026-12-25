@@ -158,3 +158,21 @@ test("skills: scanSkills returns skills in deterministic codepoint order", () =>
 	const schema = activateSkillSchema(found) as { properties: { name: { enum: string[] } } };
 	assert.deepEqual(schema.properties.name.enum, ["Mid", "alpha", "zeta"]);
 });
+
+test("skills: disable-model-invocation true excludes skill; false and omitted remain included", () => {
+	const { home, agentDir } = homeWithAgentDir();
+	const root = path.join(agentDir, "skills");
+	const write = (rel: string, body: string) => {
+		const dir = path.join(root, rel);
+		fs.mkdirSync(dir, { recursive: true });
+		fs.writeFileSync(path.join(dir, "SKILL.md"), body);
+	};
+	write("hidden-bare", "---\nname: hidden-bare\ndescription: hidden\ndisable-model-invocation: true\n---\n");
+	write("hidden-quoted", "---\nname: hidden-quoted\ndescription: hidden\ndisable-model-invocation: \"true\"\n---\n");
+	write("hidden-comment", "---\nname: hidden-comment\ndescription: hidden\ndisable-model-invocation: TRUE # internal\n---\n");
+	write("shown-false", "---\nname: shown-false\ndescription: shown\ndisable-model-invocation: false\n---\n");
+	write("shown-omitted", "---\nname: shown-omitted\ndescription: shown\n---\n");
+
+	const names = scanSkills({ home, agentDir }).map((s) => s.name);
+	assert.deepEqual(names, ["shown-false", "shown-omitted"]);
+});

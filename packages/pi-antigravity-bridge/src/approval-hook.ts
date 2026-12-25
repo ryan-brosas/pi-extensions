@@ -280,6 +280,9 @@ export function mergeGateGroupIntoAcpHome(stagedHome: string, sourceDir: string 
 	} catch {
 		/* absent or unparsable: the merge result is gate-only */
 	}
+	// Strip foreign "reflex-gate" group so reflex-gate agy cannot double-fire
+	// alongside this bridge's own approval gate; all other foreign groups stay.
+	delete merged["reflex-gate"];
 	merged[gateGroupKey()] = group;
 	const next = JSON.stringify(merged, null, 2) + "\n";
 	fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });

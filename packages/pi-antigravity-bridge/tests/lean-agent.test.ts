@@ -231,4 +231,23 @@ describe("stageLeanAgentInHome", () => {
 		fs.rmSync(staged, { recursive: true, force: true });
 		fs.rmSync(geminiHome, { recursive: true, force: true });
 	});
+
+	test("fabricExclusive lean body teaches fabric_exec and bridge_tool_info schema discovery without bridge_call_tool", () => {
+		const body = leanAgentBody({
+			tools: [{ name: "fabric_exec", description: "Run TypeScript via Fabric." }],
+			fabricExclusive: true,
+		});
+		assert.equal(body.includes('ToolName "fabric_exec"'), true);
+		assert.equal(body.includes("Run TypeScript via Fabric."), true);
+		assert.equal(body.includes("bridge_poll_result"), true);
+		assert.equal(body.includes("bridge_tool_info"), true);
+		assert.equal(body.includes("bridge_call_tool"), false);
+		assert.equal(body.includes('"codemode"'), false);
+		const pyBody = leanAgentBody({
+			tools: [{ name: "fabric_exec", description: "Run Python via Fabric." }],
+			fabricExclusive: true,
+		});
+		assert.equal(pyBody.includes("Run Python via Fabric."), true);
+		assert.equal(pyBody.includes("TypeScript"), false);
+	});
 });
