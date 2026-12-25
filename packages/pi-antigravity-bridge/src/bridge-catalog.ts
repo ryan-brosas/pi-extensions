@@ -234,10 +234,7 @@ export function bridgeCatalogSplit<T extends BridgeToolInfo>(
 	if (opts.mode === "none") {
 		return { directDefs: [], proxiedForInfo: [], fabricExclusive: false };
 	}
-	if (
-		isFabricExclusivePlacement(opts.fabricPlacement) &&
-		authorized.some((t) => t.name === "fabric_exec")
-	) {
+	if (isFabricExclusivePlacement(opts.fabricPlacement)) {
 		const directDefs = authorized
 			.filter((t) => opts.fabricPlacement!.tools[t.name] === "model")
 			.map(toDirectToolDef)

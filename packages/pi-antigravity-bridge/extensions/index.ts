@@ -405,16 +405,35 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			if (!leanAgent) return undefined;
 			// No bridge, no lean: the body would teach a tool surface nothing
 			// exposes (bridgeTools none, or the listener never started).
-			if (!mcpHandle || getBridgeTools().length === 0) {
+			const authorized = getBridgeTools();
+			if (!mcpHandle || authorized.length === 0) {
 				if (!leanSkippedWarned) {
 					leanSkippedWarned = true;
 					fileLog.log("lean-skipped", { reason: "no bridge tools" }, "warn");
 				}
 				return undefined;
 			}
+			const split = bridgeCatalogSplit(authorized, {
+				mode: loadConfig().bridgeTools,
+				lean: true,
+				fabricPlacement: queryFabricPlacement(pi),
+			});
+			if (split.fabricExclusive) {
+				if (split.directDefs.length === 0) {
+					if (!leanSkippedWarned) {
+						leanSkippedWarned = true;
+						fileLog.log("lean-skipped", { reason: "no fabric model tools" }, "warn");
+					}
+					return undefined;
+				}
+				return {
+					name: LEAN_AGENT_NAME,
+					body: leanAgentBody({ tools: split.directDefs, fabricExclusive: true }),
+				};
+			}
 			return {
 				name: LEAN_AGENT_NAME,
-				body: leanAgentBody({ tools: getBridgeTools(), codemodeDirect: loadConfig().bridgeTools === "codemode" }),
+				body: leanAgentBody({ tools: authorized, codemodeDirect: loadConfig().bridgeTools === "codemode" }),
 			};
 		},
 		// Resolved per turn: /agy and AGY_USAGE_ESTIMATE changes apply without
@@ -1069,6 +1088,13 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				extras: resolveDirectToolExtras(engine, leanAgent),
 				fabricPlacement: queryFabricPlacement(pi),
 			}).fabricExclusive,
+		hasFabricExecDirect: () =>
+			bridgeCatalogSplit(getBridgeTools(), {
+				mode: loadConfig().bridgeTools,
+				lean: leanAgent,
+				extras: resolveDirectToolExtras(engine, leanAgent),
+				fabricPlacement: queryFabricPlacement(pi),
+			}).directDefs.some((tool) => tool.name === "fabric_exec"),
 		engine,
 		leanAgent,
 		log: fileLog.log.bind(fileLog),

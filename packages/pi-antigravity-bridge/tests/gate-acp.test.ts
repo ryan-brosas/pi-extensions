@@ -289,3 +289,134 @@ test("ACP MCP round-trip: fabric_exec exclusive catalog, sync call, and escalati
 		await handle.close();
 	}
 });
+
+test("staged approval-hook script enforces deny/allow/all-tools reads end-to-end through /approval", async () => {
+	const { execFile } = await import("node:child_process");
+	const { hookScriptSource } = await import("../src/approval-hook.js");
+	const {
+		DEDICATED_GATE_TOOLS,
+		GATE_MARKER,
+		createDedicatedGateTool,
+		mapNativeToGate,
+	} = await import("../src/approval-gate.js");
+
+	const root = tmpRoot();
+	const addDir = path.join(root, "add-dir");
+	const scriptPath = path.join(root, "approval-hook.js");
+	const targetFile = path.join(root, "should-not-exist.txt");
+
+	const decisions: Array<{ tool: string; kind: string }> = [];
+	const allowSet = new Set<string>();
+	let handle!: NonNullable<Awaited<ReturnType<typeof startMcpServer>>["handle"]>;
+
+	const started = await startMcpServer(
+		{
+			listTools: () => [],
+			onToolCall: async () => ({ content: [], isError: true }),
+			onApproval: (ticket, payload) => {
+				const mapped = mapNativeToGate(payload.toolCall.name, payload.toolCall.args, "all");
+				if (!mapped) {
+					handle.approvals.resolve(ticket, { allow: false, reason: "unmapped tool" });
+					return;
+				}
+				decisions.push({ tool: payload.toolCall.name, kind: mapped.kind });
+				const gateName = DEDICATED_GATE_TOOLS[mapped.kind];
+				const toolDef = createDedicatedGateTool(
+					mapped.kind,
+					{
+						name: gateName,
+						label: gateName,
+						description: "",
+						parameters: { type: "object", properties: {} },
+						execute: async () => ({ content: [], details: {} }),
+					} as never,
+					async ({ tool }) => (allowSet.has(tool) ? { allow: true } : { allow: false, reason: `denied ${tool}` }),
+					{ verifyTicket: (t) => handle.approvals.has(t) },
+				);
+				void toolDef
+					.execute(
+						"tc-1",
+						{
+							...mapped.input,
+							[GATE_MARKER]: true,
+							__agyTicket: ticket,
+							__agyTool: payload.toolCall.name,
+						} as never,
+						undefined as never,
+						undefined,
+						{} as never,
+					)
+					.then(
+						() => {
+							handle.approvals.resolve(ticket, { allow: true });
+						},
+						(err) => {
+							handle.approvals.resolve(ticket, {
+								allow: false,
+								reason: err instanceof Error ? err.message : String(err),
+							});
+						},
+					);
+			},
+		},
+		{ approvalGateTools: () => "all", approvalTimeoutMs: 5_000 },
+	);
+	assert.equal(started.ok, true);
+	handle = started.handle!;
+
+	const runHook = (payload: Record<string, unknown>): Promise<{ status: number; decision?: string; reason?: string }> =>
+		new Promise((resolve) => {
+			const child = execFile(process.execPath, [scriptPath], { encoding: "utf8" }, (err, stdout) => {
+				const code = err && typeof (err as { code?: unknown }).code === "number" ? (err as { code: number }).code : 0;
+				const parsed = stdout?.trim() ? (JSON.parse(stdout.trim()) as { decision?: string; reason?: string }) : {};
+				resolve({ status: code, decision: parsed.decision, reason: parsed.reason });
+			});
+			child.stdin?.end(JSON.stringify(payload));
+		});
+
+	try {
+		fs.writeFileSync(
+			scriptPath,
+			hookScriptSource({ port: handle.port, token: handle.token, deadlineMs: 5_000 }),
+			{ mode: 0o700 },
+		);
+		const staged = stageGateHooks(addDir, {
+			port: handle.port,
+			token: handle.token,
+			scriptPath,
+			parkBudgetMs: 5_000,
+			gateTools: "all",
+		});
+		assert.equal(staged.wrote, true);
+
+		// 1. Deny control: write_to_file returns decision=deny with single invocation; target never created
+		const denyWrite = await runHook({
+			toolCall: { id: "u1", name: "write_to_file", args: { TargetFile: targetFile, CodeContent: "x" } },
+		});
+		assert.equal(denyWrite.status, 0);
+		assert.equal(denyWrite.decision, "deny");
+		assert.equal(fs.existsSync(targetFile), false);
+		assert.equal(decisions.length, 1);
+		assert.equal(decisions[0]?.kind, "write");
+
+		// 2. Allow control: allowlisted write_to_file returns decision=allow
+		allowSet.add("write_to_file");
+		const allowWrite = await runHook({
+			toolCall: { id: "u2", name: "write_to_file", args: { TargetFile: targetFile, CodeContent: "x" } },
+		});
+		assert.equal(allowWrite.status, 0);
+		assert.equal(allowWrite.decision, "allow");
+		assert.equal(decisions.length, 2);
+
+		// 3. All-tools read control: view_file routes through kind "read" (agy_read) and denies when blocked
+		const denyRead = await runHook({
+			toolCall: { id: "u3", name: "view_file", args: { AbsolutePath: targetFile } },
+		});
+		assert.equal(denyRead.status, 0);
+		assert.equal(denyRead.decision, "deny");
+		assert.equal(decisions.length, 3);
+		assert.equal(decisions[2]?.kind, "read");
+	} finally {
+		await handle.close();
+	}
+});

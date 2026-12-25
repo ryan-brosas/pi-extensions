@@ -46,19 +46,46 @@ export const COMPACT_RETURN_SENTENCE =
 export function leanAgentBody({
 	tools,
 	codemodeDirect = false,
+	fabricExclusive = false,
 }: {
 	tools: ReadonlyArray<LeanAgentTool>;
 	/** Whether codemode rides the direct MCP surface (bridgeTools "codemode"):
 	 *  the tool list alone cannot tell, {name:"codemode"} looks the same
 	 *  proxied (issue #57). */
 	codemodeDirect?: boolean;
+	/** Whether Pi Fabric owns the model tool surface in exclusive mode
+	 *  (full-code / enforce): only model-placed direct tools (fabric_exec)
+	 *  exist, and bridge_tool_info / bridge_call_tool are absent. */
+	fabricExclusive?: boolean;
 }): string {
 	const available = new Set(tools.map((t) => t.name));
-	const direct = DIRECT_TOOL_NAMES.filter((n) => available.has(n));
 	const parts: string[] = [
 		'You run embedded in pi as a lean agent: your only tool is call_mcp_tool, and it reaches exactly one MCP server, "pi-bridge" (the pi extension bridge).',
 		'Call it with ServerName "pi-bridge", ToolName set to the pi tool name, and Arguments set to that tool\'s arguments object.',
 	];
+	if (fabricExclusive) {
+		const modelToolNames = tools.map((t) => t.name);
+		if (available.has("fabric_exec")) {
+			parts.push(
+				'Pi Fabric exclusive mode is active: run all pi tool work through ToolName "fabric_exec" with Arguments {"code": "<TypeScript source>"} (plus optional payloads/display/timeoutMs).',
+			);
+			const fe = tools.find((t) => t.name === "fabric_exec");
+			if (fe?.description) parts.push(fe.description);
+			parts.push(COMPACT_RETURN_SENTENCE);
+		}
+		const otherDirect = modelToolNames.filter((n) => n !== "fabric_exec");
+		if (otherDirect.length > 0) {
+			parts.push(`Additional direct pi tools, call by ToolName with their arguments: ${otherDirect.join(", ")}.`);
+		}
+		parts.push(
+			'When a call answers STILL RUNNING with a callId, call ToolName "bridge_poll_result" with Arguments {"callId":"<id>"} until it settles. If the poll answer tells you to stop polling and end the turn, obey it: the settled result arrives as your next message.',
+		);
+		parts.push(
+			"Your native task and subagent tools are not pi's: never delegate through native subagent tools, do the work yourself through the pi tools above, and keep results in your reply.",
+		);
+		return `${parts.join("\n\n")}\n`;
+	}
+	const direct = DIRECT_TOOL_NAMES.filter((n) => available.has(n));
 	if (direct.length > 0) {
 		parts.push(`Direct pi tools, call by ToolName with their arguments: ${direct.join(", ")}.`);
 	}

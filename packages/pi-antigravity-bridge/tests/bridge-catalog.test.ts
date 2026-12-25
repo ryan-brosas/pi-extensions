@@ -688,4 +688,35 @@ describe("Pi Fabric exclusive tool placement", () => {
 		expect(orch.fabricExclusive).toBe(false);
 		expect(orch.directDefs.map((t) => t.name)).toEqual(["bash", "read"]);
 	});
+
+	it("stays fail-closed in exclusive mode even when fabric_exec is filtered out or bridgeTools is mcp", () => {
+		const exclusivePlacement = {
+			version: 1 as const,
+			mode: "full-code" as const,
+			tools: {
+				fabric_exec: "model" as const,
+				read: "program" as const,
+				bash: "program" as const,
+				web_search: "program" as const,
+			},
+		};
+		const withoutFabric = fabricTools.filter((t) => t.name !== "fabric_exec");
+		const hiddenSplit = bridgeCatalogSplit(withoutFabric, {
+			mode: "all",
+			lean: false,
+			fabricPlacement: exclusivePlacement,
+		});
+		expect(hiddenSplit.fabricExclusive).toBe(true);
+		expect(hiddenSplit.directDefs).toEqual([]);
+		expect(hiddenSplit.proxiedForInfo).toEqual([]);
+
+		const mcpSplit = bridgeCatalogSplit(withoutFabric, {
+			mode: "mcp",
+			lean: false,
+			fabricPlacement: exclusivePlacement,
+		});
+		expect(mcpSplit.fabricExclusive).toBe(true);
+		expect(mcpSplit.directDefs).toEqual([]);
+		expect(mcpSplit.proxiedForInfo).toEqual([]);
+	});
 });
