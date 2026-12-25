@@ -439,3 +439,219 @@ test("an approval park with no streaming antigravity turn denies with the delega
 		await s1.leave();
 	}
 });
+
+test("bridgeRealm preserves a 1.24.1-shaped legacy realm with live sibling and stashed fork", async () => {
+	withTmpAgentDir();
+	const realmKey = Symbol.for("pi-antigravity-bridge.runtime");
+	const realmBrand = Symbol.for("pi-antigravity-bridge.realm.brand");
+
+	type MemberPort = {
+		sessionId(): string | undefined;
+		streamSimple: BridgeStreamSimple;
+	};
+	const members = new Set<MemberPort>();
+	const forks = new Map<string, { conversationId: string; lastStepIdx: number }>();
+	const legacyStore = { id: "legacy-store" };
+	let disposeCalls = 0;
+
+	// Shape of a 1.24.1 Realm: branded, store/streamSimple/join + fork methods,
+	// missing setApprovalGateTools / approvalGateTools.
+	const legacyRealm = {
+		[realmBrand]: true,
+		store: legacyStore,
+		streamSimple: ((model, context, options) => {
+			const sid = options?.sessionId;
+			const target = [...members].find((m) => m.sessionId() === sid);
+			if (!target) throw new Error(`missing member for ${sid}`);
+			return target.streamSimple(model, context, options);
+		}) as BridgeStreamSimple,
+		join: (port: MemberPort) => {
+			members.add(port);
+			return {
+				attachBridge: async () => ({ ok: true, first: members.size === 1 }),
+				claim: () => {},
+				leave: async () => {
+					members.delete(port);
+				},
+			};
+		},
+		stashFork: (file: string, _count: number, record: { conversationId: string; lastStepIdx: number }) => {
+			forks.set(file, record);
+		},
+		consumeFork: (file: string, _count: number) => {
+			const record = forks.get(file);
+			forks.delete(file);
+			return record ? { record } : {};
+		},
+		clearForkFor: (file: string) => {
+			forks.delete(file);
+		},
+		clearForks: () => {
+			forks.clear();
+		},
+		dispose: async () => {
+			disposeCalls++;
+			members.clear();
+			forks.clear();
+		},
+	};
+	Reflect.set(globalThis, realmKey, legacyRealm);
+
+	const sibling = legacyRealm.join({
+		sessionId: () => "sess-sibling",
+		streamSimple: makeStream("from-sibling"),
+	});
+	legacyRealm.stashFork("/tmp/parent.jsonl", 3, { conversationId: "fork-conv-1", lastStepIdx: 2 });
+
+	const adapted = bridgeRealm();
+	assert.equal(disposeCalls, 0);
+	assert.equal(Reflect.get(globalThis, realmKey), legacyRealm);
+	assert.equal(bridgeRealm(), adapted);
+	assert.equal(adapted.store, legacyStore);
+
+	// Stashed tip-/clone fork survives upgrade untouched.
+	assert.deepEqual(adapted.consumeFork("/tmp/parent.jsonl", 3), {
+		record: { conversationId: "fork-conv-1", lastStepIdx: 2 },
+	});
+
+	// Gate coverage stays clamped to "changes" because the legacy listener only enforces "changes".
+	assert.equal(adapted.approvalGateTools(), "changes");
+	adapted.setApprovalGateTools("all");
+	assert.equal(adapted.approvalGateTools(), "changes");
+
+	const upgraded = adapted.join({
+		sessionId: () => "sess-upgraded",
+		streamSimple: makeStream("from-upgraded"),
+		hasActiveTurn: () => false,
+		conversationId: () => "conv-upgraded",
+	});
+
+	const siblingOut = await adapted
+		.streamSimple(dummyModel, { messages: [] } as unknown as TranscriptContext, { sessionId: "sess-sibling" } as never)
+		.result();
+	assert.equal((siblingOut.content[0] as { text: string }).text, "from-sibling");
+
+	const upgradedOut = await adapted
+		.streamSimple(dummyModel, { messages: [] } as unknown as TranscriptContext, { sessionId: "sess-upgraded" } as never)
+		.result();
+	assert.equal((upgradedOut.content[0] as { text: string }).text, "from-upgraded");
+
+	await upgraded.leave();
+	await sibling.leave();
+	assert.equal(disposeCalls, 0);
+});
+
+test("bridgeRealm adapts a pre-fork legacy realm without claim and preserves stashed forks across reload", async () => {
+	withTmpAgentDir();
+	const realmKey = Symbol.for("pi-antigravity-bridge.runtime");
+	const realmBrand = Symbol.for("pi-antigravity-bridge.realm.brand");
+
+	let disposeCalls = 0;
+	const legacyRealm = {
+		[realmBrand]: true,
+		store: { id: "prefork-store" },
+		streamSimple: makeStream("from-prefork"),
+		join: () => ({
+			attachBridge: async () => ({ ok: true, first: true }),
+			leave: async () => {},
+		}),
+		dispose: async () => {
+			disposeCalls++;
+		},
+	};
+	Reflect.set(globalThis, realmKey, legacyRealm);
+
+	const adapted1 = bridgeRealm();
+	assert.equal(disposeCalls, 0);
+	assert.equal(Reflect.get(globalThis, realmKey), legacyRealm);
+	assert.equal(adapted1.approvalGateTools(), "changes");
+	adapted1.setApprovalGateTools("all");
+	assert.equal(adapted1.approvalGateTools(), "changes");
+
+	const s1 = adapted1.join({
+		sessionId: () => "sess-prefork",
+		streamSimple: makeStream("from-prefork"),
+		hasActiveTurn: () => false,
+		conversationId: () => undefined,
+	});
+	assert.equal(typeof s1.claim, "function");
+	s1.claim(new AbortController().signal);
+
+	adapted1.stashFork("/tmp/prefork.jsonl", 5, { conversationId: "prefork-conv", lastStepIdx: 4 });
+
+	vi.resetModules();
+	const reloaded = await import("../src/runtime.js");
+	const adapted2 = reloaded.bridgeRealm();
+	assert.equal(disposeCalls, 0);
+	assert.equal(Reflect.get(globalThis, realmKey), legacyRealm);
+	assert.deepEqual(adapted2.consumeFork("/tmp/prefork.jsonl", 5), {
+		record: { conversationId: "prefork-conv", lastStepIdx: 4 },
+	});
+	assert.deepEqual(adapted2.consumeFork("/tmp/prefork.jsonl", 5), {});
+
+	await s1.leave();
+});
+
+test("bridgeRealm ignores unbranded globals, reuses full unversioned realms, and refuses incompatible branded realms", async () => {
+	withTmpAgentDir();
+	const realmKey = Symbol.for("pi-antigravity-bridge.runtime");
+	const realmBrand = Symbol.for("pi-antigravity-bridge.realm.brand");
+
+	let foreignDisposed = false;
+	Reflect.set(globalThis, realmKey, {
+		dispose: () => {
+			foreignDisposed = true;
+		},
+	});
+	const r1 = bridgeRealm();
+	assert.equal(foreignDisposed, false);
+	assert.equal(r1.approvalGateTools(), "changes");
+	await __resetRealmForTests();
+
+	// Full unversioned realm (e.g. be9b49c/81ddef1) is reused directly by identity.
+	let latched: "changes" | "all" = "changes";
+	const fullUnversioned = {
+		[realmBrand]: true,
+		store: {},
+		streamSimple: makeStream("full"),
+		join: () => ({ attachBridge: async () => ({ ok: true, first: true }), claim: () => {}, leave: async () => {} }),
+		stashFork: () => {},
+		consumeFork: () => ({}),
+		clearForkFor: () => {},
+		clearForks: () => {},
+		setApprovalGateTools: (v: "changes" | "all") => {
+			latched = v;
+		},
+		approvalGateTools: () => latched,
+		dispose: async () => {},
+	};
+	Reflect.set(globalThis, realmKey, fullUnversioned);
+	const reused = bridgeRealm();
+	assert.equal(reused, fullUnversioned);
+	reused.setApprovalGateTools("all");
+	assert.equal(reused.approvalGateTools(), "all");
+	await __resetRealmForTests();
+
+	// Incompatible branded objects missing core members throw without disposing or overwriting.
+	for (const incompatible of [
+		{ [realmBrand]: true, streamSimple: makeStream("x"), join: () => ({}) },
+		{ [realmBrand]: true, store: {}, join: () => ({}) },
+		{ [realmBrand]: true, store: {}, streamSimple: makeStream("x") },
+	]) {
+		let disposeCalls = 0;
+		const candidate = {
+			...incompatible,
+			dispose: async () => {
+				disposeCalls++;
+				throw new Error("teardown failed");
+			},
+		};
+		Reflect.set(globalThis, realmKey, candidate);
+		assert.throws(() => bridgeRealm(), /restart pi/i);
+		assert.equal(disposeCalls, 0);
+		assert.equal(Reflect.get(globalThis, realmKey), candidate);
+		await __resetRealmForTests();
+		assert.equal(disposeCalls, 1);
+		assert.equal(Reflect.get(globalThis, realmKey), undefined);
+	}
+});
