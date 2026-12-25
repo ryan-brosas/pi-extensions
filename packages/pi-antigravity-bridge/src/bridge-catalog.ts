@@ -20,6 +20,36 @@ export interface BridgeToolInfo {
 
 export const TOOL_INFO_TOOL_NAME = "bridge_tool_info";
 export const CALL_TOOL_NAME = "bridge_call_tool";
+export const FABRIC_TOOL_PLACEMENT_EVENT = "pi-fabric:tool-placement:v1";
+
+/** Tool placement reported by Pi Fabric via pi-fabric:tool-placement:v1.
+ *  Matches pi-fabric/src/protocol.ts (model | program | unavailable) plus
+ *  defensive aliases (proxy | hidden). */
+export type FabricToolPlacement = "model" | "program" | "unavailable" | "proxy" | "hidden";
+export type FabricToolPlacementMode = "full-code" | "enforce" | "orchestration" | string;
+
+export interface FabricToolPlacementResult {
+	version: 1;
+	mode: FabricToolPlacementMode;
+	exclusive?: boolean;
+	tools: Record<string, FabricToolPlacement>;
+	programCallable?: string[];
+}
+
+/** True when Pi Fabric reports exclusive mode (full-code / enforce) with
+ *  fabric_exec placed on the model surface. */
+export function isFabricExclusivePlacement(
+	placement: FabricToolPlacementResult | null | undefined,
+): placement is FabricToolPlacementResult {
+	if (!placement || placement.version !== 1 || !placement.tools || typeof placement.tools !== "object") {
+		return false;
+	}
+	const exclusive =
+		placement.exclusive === true ||
+		placement.mode === "full-code" ||
+		placement.mode === "enforce";
+	return exclusive && placement.tools["fabric_exec"] === "model";
+}
 const MAX_DESC_NAMES_CHARS = 4000;
 const MAX_INFO_TOOLS_PER_CALL = 20;
 
@@ -194,17 +224,36 @@ export function codemodeCatalog<T extends BridgeToolInfo>(
  *  stay direct in tools/list, but info serves the full authorized discovery set). */
 export function bridgeCatalogSplit<T extends BridgeToolInfo>(
 	authorized: readonly T[],
-	opts: { mode: BridgeTools; lean: boolean; extras?: ReadonlySet<string> },
-): { directDefs: DirectBridgeToolDef[]; proxiedForInfo: T[] } {
+	opts: {
+		mode: BridgeTools;
+		lean: boolean;
+		extras?: ReadonlySet<string>;
+		fabricPlacement?: FabricToolPlacementResult | null;
+	},
+): { directDefs: DirectBridgeToolDef[]; proxiedForInfo: T[]; fabricExclusive: boolean } {
+	if (opts.mode === "none") {
+		return { directDefs: [], proxiedForInfo: [], fabricExclusive: false };
+	}
+	if (
+		isFabricExclusivePlacement(opts.fabricPlacement) &&
+		authorized.some((t) => t.name === "fabric_exec")
+	) {
+		const directDefs = authorized
+			.filter((t) => opts.fabricPlacement!.tools[t.name] === "model")
+			.map(toDirectToolDef)
+			.sort((a, b) => compareCodepoint(a.name, b.name));
+		return { directDefs, proxiedForInfo: [], fabricExclusive: true };
+	}
 	if (opts.mode === "codemode") {
 		const cm = codemodeCatalog(authorized, opts.lean ? undefined : opts.extras);
 		cm.direct.sort((a, b) => compareCodepoint(a.name, b.name));
-		return { directDefs: cm.direct, proxiedForInfo: opts.lean ? [...authorized] : cm.proxied };
+		return { directDefs: cm.direct, proxiedForInfo: opts.lean ? [...authorized] : cm.proxied, fabricExclusive: false };
 	}
 	const { direct, proxied } = partitionBridgeTools(authorized, opts.lean ? undefined : opts.extras);
 	return {
 		directDefs: direct.map(toDirectToolDef).sort((a, b) => compareCodepoint(a.name, b.name)),
 		proxiedForInfo: opts.lean ? [...authorized] : proxied,
+		fabricExclusive: false,
 	};
 }
 

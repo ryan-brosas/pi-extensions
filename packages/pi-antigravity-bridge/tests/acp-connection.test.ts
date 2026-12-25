@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { test, describe } from "vitest";
 import { fileURLToPath } from "node:url";
-import { AcpConnection, translateError } from "../src/acp/connection.js";
+import { AcpConnection, isBridgeOwnPermissionRequest, translateError } from "../src/acp/connection.js";
 import { JsonRpcResponseError, JsonRpcTimeoutError } from "../src/acp/jsonrpc.js";
 import { gateGroupKey, removeGateHooks, stageGateHooks } from "../src/approval-hook.js";
 import { bridgeMcpConfigDir } from "../src/mcp-server.js";
@@ -235,4 +235,157 @@ describe("acp connection errors", () => {
 		assert.match(translated.message, /initialize succeeded/);
 		assert.match(translated.message, /network\/proxy/i);
 	});
+});
+
+describe("isBridgeOwnPermissionRequest", () => {
+	test("matches pi-bridge via tracked server, _meta.mcp.server, mcp_pi-bridge name, or call_mcp_tool ServerName", () => {
+		assert.equal(isBridgeOwnPermissionRequest({ options: [], toolCall: { title: "Call tool" } }, "pi-bridge"), true);
+		assert.equal(isBridgeOwnPermissionRequest({ options: [], toolCall: { title: "Call tool" } }, "pi-bridge-42"), true);
+		assert.equal(isBridgeOwnPermissionRequest({ options: [], toolCall: { _meta: { mcp: { server: "pi-bridge" } } } }), true);
+		assert.equal(isBridgeOwnPermissionRequest({ options: [], toolCall: { name: "mcp_pi-bridge_fabric_exec" } }), true);
+		assert.equal(
+			isBridgeOwnPermissionRequest({
+				options: [],
+				toolCall: { name: "call_mcp_tool", rawInput: { ServerName: "pi-bridge-7", ToolName: "fabric_exec" } },
+			}),
+			true,
+		);
+	});
+
+	test("rejects native tools (even with spoofed title), foreign MCP servers, and undefined params", () => {
+		assert.equal(isBridgeOwnPermissionRequest(undefined), false);
+		assert.equal(isBridgeOwnPermissionRequest({ options: [], toolCall: { name: "create_file", title: "pi-bridge_fabric_exec" } }), false);
+		assert.equal(isBridgeOwnPermissionRequest({ options: [], toolCall: { name: "run_command", title: "pi-bridge: fabric_exec" } }), false);
+		assert.equal(isBridgeOwnPermissionRequest({ options: [], toolCall: { _meta: { mcp: { server: "paper" } } } }), false);
+		assert.equal(isBridgeOwnPermissionRequest({ options: [], toolCall: { name: "mcp_paper_delete_nodes" } }), false);
+		assert.equal(
+			isBridgeOwnPermissionRequest({
+				options: [],
+				toolCall: { name: "call_mcp_tool", rawInput: { ServerName: "paper", ToolName: "delete_nodes" } },
+			}),
+			false,
+		);
+	});
+});
+
+test("acp connection: pi-bridge permission request auto-allows under deny policy while native requests stay gated", async () => {
+	const fakeServer = fileURLToPath(new URL("./helpers/fake-acp-server.mjs", import.meta.url));
+	const runScenario = async (scenario: string, withHandler: boolean) => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-acp-perm-"));
+		const logFile = path.join(dir, "wire.jsonl");
+		let handlerCalls = 0;
+		const logs: Array<{ msg: string; data?: unknown }> = [];
+		const conn = new AcpConnection({
+			cwd: dir,
+			bin: process.execPath,
+			binArgs: [fakeServer],
+			extraEnv: { ACP_FAKE_SCENARIO: scenario, ACP_FAKE_LOG: logFile },
+			permissions: () => "deny",
+			onPermissionRequest: withHandler
+				? async () => {
+					handlerCalls += 1;
+					return "deny";
+				}
+				: undefined,
+			log: (msg, data) => logs.push({ msg, data }),
+			onUpdate: () => {},
+			onExit: () => {},
+		});
+		try {
+			await conn.start();
+			const { sessionId } = await conn.newSession(dir);
+			await conn.prompt(sessionId, "go");
+			const wire = fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+			const permAnswer = wire.find((e) => "_permissionAnswer" in e);
+			return { permAnswer, handlerCalls, logs };
+		} finally {
+			conn.kill();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	};
+
+	const bridgeWithHandler = await runScenario("permission-pi-bridge", true);
+	assert.equal(bridgeWithHandler.permAnswer?._permissionAnswer, "allow");
+	assert.equal(bridgeWithHandler.handlerCalls, 0);
+	assert.ok(bridgeWithHandler.logs.some((e) => e.msg === "permission" && (e.data as { policy?: string })?.policy === "pi-bridge-auto"));
+
+	const bridgeHeadless = await runScenario("permission-pi-bridge", false);
+	assert.equal(bridgeHeadless.permAnswer?._permissionAnswer, "allow");
+
+	const nativeWithHandler = await runScenario("permission", true);
+	assert.equal(nativeWithHandler.permAnswer?._permissionAnswer, "deny");
+	assert.equal(nativeWithHandler.handlerCalls, 1);
+
+	const nativeHeadless = await runScenario("permission", false);
+	assert.equal(nativeHeadless.permAnswer?._permissionAnswer, "deny");
+});
+
+test("acp connection: passes --add-dir bridgeMcpConfigDir() and PI_ANTIGRAVITY_BRIDGE_GATE_ACTIVE=1 only when gate hooks are staged", async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-acp-gate-env-"));
+	const probeOut = path.join(dir, "probe.json");
+	const probeScript = path.join(dir, "probe.mjs");
+	fs.writeFileSync(
+		probeScript,
+		[
+			'import fs from "node:fs";',
+			'fs.writeFileSync(process.env.PROBE_OUT, JSON.stringify({ argv: process.argv.slice(2), gateActive: process.env.PI_ANTIGRAVITY_BRIDGE_GATE_ACTIVE ?? null }));',
+			'process.exit(1);',
+		].join("\n"),
+	);
+	const gateDir = bridgeMcpConfigDir();
+	const prevGateEnv = process.env.PI_ANTIGRAVITY_BRIDGE_GATE_ACTIVE;
+	try {
+		// Case 1: gate hooks staged -> --add-dir <gateDir> + PI_ANTIGRAVITY_BRIDGE_GATE_ACTIVE=1
+		stageGateHooks(gateDir, { port: 1, token: "t", scriptPath: "/tmp/hook.js", parkBudgetMs: 60_000 });
+		const connOn = new AcpConnection({
+			cwd: dir,
+			bin: process.execPath,
+			binArgs: [probeScript],
+			extraEnv: { PROBE_OUT: probeOut },
+			log: () => {},
+			onUpdate: () => {},
+			onExit: () => {},
+		});
+		await assert.rejects(connOn.start());
+		const onData = JSON.parse(fs.readFileSync(probeOut, "utf8")) as { argv: string[]; gateActive: string | null };
+		const addIdx = onData.argv.indexOf("--add-dir");
+		assert.ok(addIdx >= 0 && onData.argv[addIdx + 1] === gateDir, "staged gate must add --add-dir bridgeMcpConfigDir()");
+		assert.equal(onData.gateActive, "1");
+
+		// Case 1b: deduplicated when --add-dir <gateDir> is already present
+		const connDedup = new AcpConnection({
+			cwd: dir,
+			bin: process.execPath,
+			binArgs: [probeScript, "--add-dir", gateDir],
+			extraEnv: { PROBE_OUT: probeOut },
+			log: () => {},
+			onUpdate: () => {},
+			onExit: () => {},
+		});
+		await assert.rejects(connDedup.start());
+		const dedupData = JSON.parse(fs.readFileSync(probeOut, "utf8")) as { argv: string[]; gateActive: string | null };
+		assert.equal(dedupData.argv.filter((a) => a === "--add-dir").length, 1, "must not duplicate --add-dir");
+
+		// Case 2: gate hooks unstaged -> no --add-dir and PI_ANTIGRAVITY_BRIDGE_GATE_ACTIVE omitted (even if parent set it)
+		removeGateHooks(gateDir);
+		process.env.PI_ANTIGRAVITY_BRIDGE_GATE_ACTIVE = "1";
+		const connOff = new AcpConnection({
+			cwd: dir,
+			bin: process.execPath,
+			binArgs: [probeScript],
+			extraEnv: { PROBE_OUT: probeOut },
+			log: () => {},
+			onUpdate: () => {},
+			onExit: () => {},
+		});
+		await assert.rejects(connOff.start());
+		const offData = JSON.parse(fs.readFileSync(probeOut, "utf8")) as { argv: string[]; gateActive: string | null };
+		assert.equal(offData.argv.includes("--add-dir"), false, "unstaged gate must not add --add-dir");
+		assert.equal(offData.gateActive, null, "must not leak PI_ANTIGRAVITY_BRIDGE_GATE_ACTIVE from parent");
+	} finally {
+		removeGateHooks(gateDir);
+		if (prevGateEnv === undefined) delete process.env.PI_ANTIGRAVITY_BRIDGE_GATE_ACTIVE;
+		else process.env.PI_ANTIGRAVITY_BRIDGE_GATE_ACTIVE = prevGateEnv;
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
 });

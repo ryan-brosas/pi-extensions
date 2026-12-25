@@ -53,6 +53,9 @@ export interface AcpDriverOptions {
 	binArgs?: string[] | (() => string[]);
 	/** Native agy only: isolate inherited global MCP from other pi sessions. */
 	isolateHome?: boolean;
+	/** Per-spawn staged home inheritance flags (resolved dynamically so config
+	 *  changes recycle the idle connection and re-stage cleanly). */
+	homeOptions?: () => { inheritGeminiSkills?: boolean; inheritGeminiMcp?: boolean };
 	/** Lean agent mode, resolved once per spawn. When defined, the connection
 	 *  stages the agent file into the isolated home and `--agent <name>` is
 	 *  appended to the spawned argv. Undefined = off. Resolving HERE (not in
@@ -168,6 +171,7 @@ export class AcpDriver implements TurnDriver {
 	#state: DriverState = "idle";
 	#conn: AcpConnection | undefined;
 	#connElicitation: boolean | undefined;
+	#connHomeKey: string | undefined;
 	#generation = 0;
 	#active: ActiveTurn | undefined;
 	#queueTail: Promise<void> = Promise.resolve();
@@ -758,16 +762,24 @@ export class AcpDriver implements TurnDriver {
 		}
 		this.#conn = undefined;
 		this.#connElicitation = undefined;
+		this.#connHomeKey = undefined;
 		this.#state = "dead";
 		return conn;
 	}
 
 	#ensureConnection(cwd: string): Promise<AcpConnection> {
 		const elicitationOn = this.#opts.onElicitationRequest !== undefined && (this.#opts.elicitationEnabled?.() ?? true);
+		const homeOpts = this.#opts.homeOptions?.();
+		const homeKey = `${homeOpts?.inheritGeminiSkills !== false}:${homeOpts?.inheritGeminiMcp !== false}`;
 		if (this.#conn?.alive) {
-			if (this.#connElicitation === undefined || this.#connElicitation === elicitationOn) return Promise.resolve(this.#conn);
-			// The capability is fixed at initialize. A config change recycles the
-			// idle connection so the next request performs a fresh handshake.
+			if (
+				(this.#connElicitation === undefined || this.#connElicitation === elicitationOn)
+				&& (this.#connHomeKey === undefined || this.#connHomeKey === homeKey)
+			) {
+				return Promise.resolve(this.#conn);
+			}
+			// These settings are fixed at spawn/initialize. A config change
+			// recycles the idle connection so the next request re-stages cleanly.
 			this.#detachConn(true)?.kill();
 		}
 		this.#generation += 1;
@@ -783,6 +795,7 @@ export class AcpDriver implements TurnDriver {
 					stableTag: this.#homeTag,
 					keepOnExit: true,
 					shouldKeepHome: (): boolean => this.#conn !== undefined && this.#conn !== conn,
+					...(homeOpts ?? {}),
 				}
 				: false,
 			leanAgent: lean,
@@ -812,6 +825,7 @@ export class AcpDriver implements TurnDriver {
 		});
 		this.#conn = conn;
 		this.#connElicitation = elicitationOn;
+		this.#connHomeKey = homeKey;
 		this.#log("spawn", { bin: typeof this.#opts.bin === "function" ? this.#opts.bin() : this.#opts.bin });
 		return conn.start().then(
 			() => {

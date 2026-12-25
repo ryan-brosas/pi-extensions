@@ -15,6 +15,7 @@ import {
 	ACP_TOOL_NOTE,
 	CODEMODE_MIXED_NOTE,
 	CODEMODE_NOTE,
+	FABRIC_EXEC_NOTE,
 	SYS_PROMPT_UPDATE_CAP,
 	SYSTEM_PROMPT_END,
 	ELICITATION_NOTE,
@@ -1386,4 +1387,18 @@ test("elicitation note rides the tool notes only when enabled", () => {
 	assert.ok(on.includes(ELICITATION_NOTE));
 	assert.ok(on.includes("never reach the user unless ACP elicitation is enabled"));
 	assert.ok(on.indexOf(ELICITATION_NOTE) > on.indexOf(TOOL_PRIORITY_NOTE));
+});
+
+test("fabricExclusive ships FABRIC_EXEC_NOTE and suppresses ACP_TOOL_NOTE / CODEMODE notes", () => {
+	const out = buildFullPrompt(SYS, "", "hello", {
+		fabricExclusive: true,
+		acpToolsDirect: true,
+		codemodeOnly: true,
+		codemodeMixed: true,
+	});
+	assert.ok(out.includes(FABRIC_EXEC_NOTE), "FABRIC_EXEC_NOTE must be included");
+	assert.equal(out.includes(ACP_TOOL_NOTE), false, "ACP_TOOL_NOTE must be suppressed");
+	assert.equal(out.includes(CODEMODE_NOTE), false, "CODEMODE_NOTE must be suppressed");
+	assert.equal(out.includes(CODEMODE_MIXED_NOTE), false, "CODEMODE_MIXED_NOTE must be suppressed");
+	assert.ok(out.indexOf(FABRIC_EXEC_NOTE) > out.indexOf(TOOL_PRIORITY_NOTE));
 });

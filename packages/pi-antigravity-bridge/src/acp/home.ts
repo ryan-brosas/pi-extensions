@@ -65,6 +65,12 @@ export interface StageAgyHomeOptions {
 	 *  path stable preserves Gemini's prefix cache on session/load while
 	 *  keeping same-pid drivers isolated (issue #71). */
 	stableTag?: string;
+	/** Inherit ~/.gemini/config/skills and ~/.gemini/config/skills.json into
+	 *  the staged home. Defaults to true. */
+	inheritGeminiSkills?: boolean;
+	/** Inherit foreign MCP servers from ~/.gemini/config/mcp_config.json into
+	 *  the staged home. Defaults to true. */
+	inheritGeminiMcp?: boolean;
 	/** This session's bridge entry, written ENABLED straight into the staged
 	 *  config (issue #14). Never ride the suppression marker here: the marker
 	 *  hides bridges from an agy reading the GLOBAL config, and a private-home
@@ -84,25 +90,30 @@ export function stageAgyHome(opts: StageAgyHomeOptions = {}): string {
 	const geminiHome = opts.geminiHome ?? path.join(os.homedir(), ".gemini");
 	const globalConfigDir = path.join(geminiHome, "config");
 	const globalMcpPath = path.join(globalConfigDir, "mcp_config.json");
+	const inheritMcp = opts.inheritGeminiMcp !== false;
+	const inheritSkills = opts.inheritGeminiSkills !== false;
 	let config: Record<string, unknown> = { mcpServers: {} };
-	try {
-		// Tolerant of the CLI's 0-byte fresh-install file and a UTF-8 BOM;
-		// only a missing file means "no config at all" (issue #11).
-		config = record(readGlobalMcpConfig(globalMcpPath), globalMcpPath);
-	} catch (err) {
-		if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-			throw new Error(`Cannot isolate inherited MCP config ${globalMcpPath}: ${err instanceof Error ? err.message : String(err)}`);
+	let filtered: Record<string, unknown> = {};
+	if (inheritMcp) {
+		try {
+			// Tolerant of the CLI's 0-byte fresh-install file and a UTF-8 BOM;
+			// only a missing file means "no config at all" (issue #11).
+			config = record(readGlobalMcpConfig(globalMcpPath), globalMcpPath);
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+				throw new Error(`Cannot isolate inherited MCP config ${globalMcpPath}: ${err instanceof Error ? err.message : String(err)}`);
+			}
 		}
+		const servers = record(config.mcpServers ?? {}, `${globalMcpPath} mcpServers`);
+		filtered = Object.fromEntries(
+			Object.entries(servers).filter(([name, entry]) => {
+				if (/^pi-bridge(?:-\d+)?$/.test(name)) return false;
+				// Strict: a non-true spelling may still read as enabled to agy, and a
+				// wrong drop removes a live server.
+				return !(entry && typeof entry === "object" && (entry as { disabled?: unknown }).disabled === true);
+			}),
+		);
 	}
-	const servers = record(config.mcpServers ?? {}, `${globalMcpPath} mcpServers`);
-	const filtered: Record<string, unknown> = Object.fromEntries(
-		Object.entries(servers).filter(([name, entry]) => {
-			if (/^pi-bridge(?:-\d+)?$/.test(name)) return false;
-			// Strict: a non-true spelling may still read as enabled to agy, and a
-			// wrong drop removes a live server.
-			return !(entry && typeof entry === "object" && (entry as { disabled?: unknown }).disabled === true);
-		}),
-	);
 	if (opts.ownBridge) {
 		filtered[bridgeServerName(opts.ownBridge.pid)] = bridgeServerEntry({ ...opts.ownBridge, disabled: false });
 	}
@@ -140,6 +151,7 @@ export function stageAgyHome(opts: StageAgyHomeOptions = {}): string {
 		if (fs.existsSync(globalConfigDir)) {
 			for (const entry of fs.readdirSync(globalConfigDir, { withFileTypes: true })) {
 				if (entry.name === "mcp_config.json") continue;
+				if (!inheritSkills && (entry.name === "skills" || entry.name === "skills.json")) continue;
 				const source = path.join(globalConfigDir, entry.name);
 				const target = path.join(stagedConfigDir, entry.name);
 				let stat: fs.Stats | fs.Dirent = entry;

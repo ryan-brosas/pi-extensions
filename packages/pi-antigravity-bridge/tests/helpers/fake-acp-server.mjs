@@ -584,6 +584,43 @@ async function handle(msg) {
         streaming = false;
         return;
       }
+      if (scenario === "permission-pi-bridge") {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "t-bridge",
+              name: "mcp_pi-bridge_fabric_exec",
+              title: "pi-bridge_fabric_exec",
+              kind: "other",
+              status: "pending",
+              _meta: { mcp: { server: "pi-bridge", tool: "fabric_exec" } },
+            },
+          },
+        });
+        send({
+          jsonrpc: "2.0",
+          id: 100,
+          method: "session/request_permission",
+          params: {
+            sessionId,
+            toolCall: {
+              toolCallId: "t-bridge",
+              kind: "other",
+              status: "pending",
+              title: "Call fabric_exec?",
+            },
+            options: [
+              { optionId: "allow", name: "Allow", kind: "allow_once" },
+              { optionId: "deny", name: "Deny", kind: "reject_once" },
+            ],
+          },
+        });
+        return; // resumed by the client's response above
+      }
       if (scenario === "permission" || scenario === "permission-twice" || scenario === "permission-different-input" || scenario === "permission-late" || scenario === "permission-cancel") {
         send({
           jsonrpc: "2.0",

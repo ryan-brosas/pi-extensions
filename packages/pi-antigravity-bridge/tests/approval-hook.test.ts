@@ -21,6 +21,7 @@ import {
 	gateHooksStaged,
 	hookScriptSource,
 	isBridgeOwnMcpCall,
+	mergeGateGroupIntoAcpHome,
 	removeGateHooks,
 	stagedTimeoutSeconds,
 	stageGateHooks,
@@ -215,4 +216,26 @@ test("buildGateGroup carries port/token only through the script path", () => {
 	const handler = (group as { PreToolUse: Array<{ hooks: Array<{ command: string }> }> }).PreToolUse[0].hooks[0];
 	assert.equal(handler.command, 'node "/data/dir/approval-hook.mjs"');
 	assert.equal(handler.command.includes("secret-token"), false, "token stays in the script file, not hooks.json");
+});
+
+test("mergeGateGroupIntoAcpHome strips reflex-gate while preserving other foreign groups", () => {
+	const root = tmpDir();
+	const bridgeDir = path.join(root, "bridge");
+	const stagedHome = path.join(root, "home");
+	fs.mkdirSync(path.join(stagedHome, "config"), { recursive: true });
+	stageGateHooks(bridgeDir, opts);
+	fs.writeFileSync(
+		path.join(stagedHome, "config", "hooks.json"),
+		JSON.stringify({
+			"reflex-gate": { enabled: true, PreToolUse: [{ matcher: ".*", hooks: [{ type: "command", command: "reflex-gate agy" }] }] },
+			herdr: { enabled: true, PreToolUse: [] },
+		}),
+	);
+	const res = mergeGateGroupIntoAcpHome(stagedHome, bridgeDir);
+	assert.equal(res.wrote, true);
+	const merged = readJson(path.join(stagedHome, "config", "hooks.json"));
+	assert.equal("reflex-gate" in merged, false, "reflex-gate must be stripped to prevent double-gating");
+	assert.ok("herdr" in merged, "other foreign groups must be preserved");
+	assert.ok(gateGroupKey() in merged, "bridge gate group must be added");
+	fs.rmSync(root, { recursive: true, force: true });
 });

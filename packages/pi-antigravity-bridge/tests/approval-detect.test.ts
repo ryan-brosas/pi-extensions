@@ -166,13 +166,83 @@ test("pi-owned settings candidates resolve against agentDir and CONFIG_DIR_NAME 
 	fs.rmSync(cwd, { recursive: true, force: true });
 });
 
+test("detects pi-fabric from settings specs and <agentDir>/fabric.json", () => {
+	for (const spec of ["npm:pi-fabric@1.0.0", "npm:@earendil-works/pi-fabric@1.0.0", "/mnt/hdd2/projects/pi-fabric"]) {
+		const home = tmpHome();
+		const agentDir = path.join(home, ".pi", "agent");
+		const settings = path.join(agentDir, "settings.json");
+		fs.mkdirSync(agentDir, { recursive: true });
+		fs.writeFileSync(settings, JSON.stringify({ packages: [spec, "npm:my-pi-fabric-clone@1.0.0"] }));
+		const hits = detectPermissionGateExtensions({ home, cwd: home, agentDir, settingsFiles: [] });
+		assert.deepEqual(hits.map((h) => h.name), ["pi-fabric"], `spec ${spec} should detect pi-fabric`);
+		assert.match(hits[0].evidence, /^settings:/);
+		fs.rmSync(home, { recursive: true, force: true });
+	}
+	// Boundary rejection: prefix/suffix lookalikes do not match.
+	{
+		const home = tmpHome();
+		const agentDir = path.join(home, ".pi", "agent");
+		fs.mkdirSync(agentDir, { recursive: true });
+		fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ packages: ["npm:pi-fabric-helper@1.0.0", "npm:my-pi-fabric@1.0.0"] }));
+		const hits = detectPermissionGateExtensions({ home, cwd: home, agentDir, settingsFiles: [] });
+		assert.deepEqual(hits, []);
+		fs.rmSync(home, { recursive: true, force: true });
+	}
+	// On-disk marker: <agentDir>/fabric.json.
+	{
+		const home = tmpHome();
+		const agentDir = path.join(home, ".pi", "agent");
+		fs.mkdirSync(agentDir, { recursive: true });
+		fs.writeFileSync(path.join(agentDir, "fabric.json"), "{}");
+		const hits = detectPermissionGateExtensions({ home, cwd: home, agentDir, settingsFiles: [] });
+		assert.deepEqual(hits.map((h) => h.name), ["pi-fabric"]);
+		assert.match(hits[0].evidence, /^config:.*fabric\.json$/);
+		fs.rmSync(home, { recursive: true, force: true });
+	}
+});
+
+test("detects reflex-gate from settings extensions and on-disk extension files", () => {
+	{
+		const home = tmpHome();
+		const agentDir = path.join(home, ".pi", "agent");
+		fs.mkdirSync(agentDir, { recursive: true });
+		fs.writeFileSync(
+			path.join(agentDir, "settings.json"),
+			JSON.stringify({ extensions: ["./extensions/reflex-gate.ts"] }),
+		);
+		const hits = detectPermissionGateExtensions({ home, cwd: home, agentDir, settingsFiles: [] });
+		assert.deepEqual(hits.map((h) => h.name), ["reflex-gate"]);
+		assert.match(hits[0].evidence, /^settings:/);
+		fs.rmSync(home, { recursive: true, force: true });
+	}
+	for (const extFile of ["reflex-gate.ts", "reflex-gate.js"]) {
+		const home = tmpHome();
+		const agentDir = path.join(home, ".pi", "agent");
+		const extDir = path.join(agentDir, "extensions");
+		fs.mkdirSync(extDir, { recursive: true });
+		fs.writeFileSync(path.join(extDir, extFile), "export default () => {};");
+		const hits = detectPermissionGateExtensions({ home, cwd: home, agentDir, settingsFiles: [] });
+		assert.deepEqual(hits.map((h) => h.name), ["reflex-gate"], `${extFile} marker should detect reflex-gate`);
+		assert.match(hits[0].evidence, /^config:/);
+		fs.rmSync(home, { recursive: true, force: true });
+	}
+});
+
 test("resolveGateMode matrix", () => {
-	const hits = [{ name: "@rhedbull/pi-permissions", evidence: "settings:x" }];
+	const thirdParty = [{ name: "@rhedbull/pi-permissions", evidence: "settings:x" }];
+	const fabric = [{ name: "pi-fabric", evidence: "config:fabric.json" }];
+	const reflex = [{ name: "reflex-gate", evidence: "config:reflex-gate.ts" }];
 	assert.equal(resolveGateMode("auto", []), "off");
-	assert.equal(resolveGateMode("auto", hits), "shadow");
+	assert.equal(resolveGateMode("auto", thirdParty), "shadow");
+	assert.equal(resolveGateMode("auto", fabric), "dedicated");
+	assert.equal(resolveGateMode("auto", reflex), "dedicated");
+	assert.equal(resolveGateMode("auto", [...fabric, ...reflex]), "dedicated");
+	assert.equal(resolveGateMode("auto", [...fabric, ...thirdParty]), "shadow");
 	assert.equal(resolveGateMode("shadow", []), "shadow");
+	assert.equal(resolveGateMode("shadow", fabric), "shadow");
 	assert.equal(resolveGateMode("dedicated", []), "dedicated");
-	assert.equal(resolveGateMode("off", hits), "off");
+	assert.equal(resolveGateMode("off", thirdParty), "off");
+	assert.equal(resolveGateMode("off", fabric), "off");
 });
 
 test("config parses approvals block and env overrides", () => {

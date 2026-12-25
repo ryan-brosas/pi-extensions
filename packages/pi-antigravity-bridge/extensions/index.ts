@@ -135,7 +135,9 @@ import {
 import { mapAgyToolToNative } from "../src/native-tools.js";
 import {
 	CALL_TOOL_NAME,
+	FABRIC_TOOL_PLACEMENT_EVENT,
 	TOOL_INFO_TOOL_NAME,
+	type FabricToolPlacementResult,
 	type McpToolDef,
 	READ_ONLY_ANNOTATIONS,
 	bridgeCallToolDef,
@@ -152,6 +154,22 @@ import { withDialogLock } from "../src/dialog-lock.js";
 
 function resolveAgyBinary(): string {
 	return process.env.AGY_BIN || "agy";
+}
+
+function queryFabricPlacement(pi: ExtensionAPI): FabricToolPlacementResult | null {
+	let result: FabricToolPlacementResult | null = null;
+	try {
+		pi.events.emit(FABRIC_TOOL_PLACEMENT_EVENT, {
+			reply: (value: FabricToolPlacementResult) => {
+				if (value && typeof value === "object" && value.version === 1 && value.tools && typeof value.tools === "object") {
+					result = value;
+				}
+			},
+		});
+	} catch {
+		return null;
+	}
+	return result;
 }
 
 export default async function (pi: ExtensionAPI): Promise<void> {
@@ -318,8 +336,11 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		streamDriver.stagedHome = () => {
 			if (streamHome.path) return streamHome.path;
 			try {
+				const cfg = loadConfig();
 				streamHome.path = stageAgyHome({
 					prefix: "agy-home",
+					inheritGeminiSkills: cfg.inheritGeminiSkills,
+					inheritGeminiMcp: cfg.inheritGeminiMcp,
 					ownBridge: mcpHandle
 						? { pid: process.pid, port: mcpHandle.port, token: mcpHandle.token, tokenHeader: TOKEN_HEADER }
 						: undefined,
@@ -366,6 +387,13 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		bin: binary,
 		binArgs: ["acp"],
 		isolateHome: true,
+		homeOptions: () => {
+			const cfg = loadConfig();
+			return {
+				inheritGeminiSkills: cfg.inheritGeminiSkills,
+				inheritGeminiMcp: cfg.inheritGeminiMcp,
+			};
+		},
 		// Lean agent mode (restart-applies, but resolved per spawn so a flip
 		// mid-session takes effect when the driver recycles instead of
 		// desyncing the staged agent file from the argv): one resolution per
@@ -1034,6 +1062,13 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		pendingCompactionHandoff,
 		hasActiveTool: (name) => pi.getActiveTools().includes(name),
 		catalogHasTool: (name) => getBridgeTools().some((tool) => tool.name === name),
+		isFabricExclusive: () =>
+			bridgeCatalogSplit(getBridgeTools(), {
+				mode: loadConfig().bridgeTools,
+				lean: leanAgent,
+				extras: resolveDirectToolExtras(engine, leanAgent),
+				fabricPlacement: queryFabricPlacement(pi),
+			}).fabricExclusive,
 		engine,
 		leanAgent,
 		log: fileLog.log.bind(fileLog),
@@ -1374,7 +1409,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			const mode = loadConfig().bridgeTools;
 			const authorized = getBridgeTools();
 			const extras = resolveDirectToolExtras(engine, leanAgent);
-			const { directDefs, proxiedForInfo } = bridgeCatalogSplit(authorized, { mode, lean: leanAgent, extras });
+			const fabricPlacement = queryFabricPlacement(pi);
+			const { directDefs, proxiedForInfo } = bridgeCatalogSplit(authorized, { mode, lean: leanAgent, extras, fabricPlacement });
 			const tools: McpToolDef[] = [...directDefs];
 			if (mode !== "none" && proxiedForInfo.length > 0) {
 				tools.push(bridgeToolInfoDef(proxiedForInfo), bridgeCallToolDef());
@@ -1426,16 +1462,26 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 				mcpLog("poll-tool", { callId: wanted });
 				return answerPoll(roundTrips, wanted, signal, mcpLog, { handoffAfter: loadConfig().pollHandoffAfter });
 			}
-			if (name === TOOL_INFO_TOOL_NAME) {
-				// Same split as tools/list, so the pair listing can never
-				// contradict the advertised catalog (bridgeCatalogSplit owns the
-				// codemode-mode and lean gates).
-				const { proxiedForInfo } = bridgeCatalogSplit(getBridgeTools(), {
+			const currentAuthorized = () => {
+				const authorized = getBridgeTools();
+				const fabricPlacement = queryFabricPlacement(pi);
+				const split = bridgeCatalogSplit(authorized, {
 					mode: loadConfig().bridgeTools,
 					lean: leanAgent,
 					extras: resolveDirectToolExtras(engine, leanAgent),
+					fabricPlacement,
 				});
-				return Promise.resolve(formatBridgeToolInfo(proxiedForInfo, args.names));
+				const callable = split.fabricExclusive
+					? authorized.filter((tool) => fabricPlacement?.tools[tool.name] === "model")
+					: authorized;
+				return { split, callable };
+			};
+			if (name === TOOL_INFO_TOOL_NAME) {
+				// Same split as tools/list, so the pair listing can never
+				// contradict the advertised catalog (bridgeCatalogSplit owns the
+				// codemode-mode, fabric-exclusive, and lean gates).
+				const { split } = currentAuthorized();
+				return Promise.resolve(formatBridgeToolInfo(split.proxiedForInfo, args.names));
 			}
 			const dispatchPiTool = (targetName: string, targetArgs: Record<string, unknown>) =>
 				roundTrips.onToolCall(callId, targetName, targetArgs, signal).then((r) => {
@@ -1446,7 +1492,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 					return formatEscalatedAck(r, { immediateHandoff: loadConfig().pollHandoffAfter === 0 });
 				});
 			if (name === CALL_TOOL_NAME) {
-				const parsed = parseBridgeCallRequest(args, getBridgeTools());
+				const { callable } = currentAuthorized();
+				const parsed = parseBridgeCallRequest(args, callable);
 				if (!parsed.ok) {
 					return Promise.resolve({ content: [{ type: "text", text: parsed.error }], isError: true });
 				}
@@ -1455,7 +1502,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			if (name !== ACTIVATE_SKILL_TOOL_NAME) {
 				// Direct calls by tool name stay authorized so cached schemas from
 				// earlier sessions still work, while disabled/hidden tools stay blocked.
-				if (!getBridgeTools().some((tool) => tool.name === name)) {
+				const { callable } = currentAuthorized();
+				if (!callable.some((tool) => tool.name === name)) {
 					return Promise.resolve({ content: [{ type: "text", text: `Pi tool ${name} is not active or not exposed to Antigravity` }], isError: true });
 				}
 				return dispatchPiTool(name, args);
@@ -1684,7 +1732,8 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 							const reason = `dedicated approval gate tools were filtered out by pi (${dropped.join(", ")}); add them to --tools or avoid --no-tools`;
 							removeGateHooks();
 							gateUnavailable = reason;
-							fileLog.log("approval-dedicated-filtered", { dropped }, "error");
+							const level = ctx.model?.provider === "antigravity" ? "error" : "debug";
+							fileLog.log("approval-dedicated-filtered", { dropped }, level);
 							return;
 						}
 						// Info, not warn: the toast repeated a deliberate two-knob choice on
@@ -1837,6 +1886,8 @@ function settingsRows(ctx: AgyCommandCtx): string[] {
 		row("AskAntigravity model:", config.defaultModel),
 		row("AskAntigravity thinking:", config.defaultThinking),
 		row("bridge tools:", config.bridgeTools),
+		row("inherit Gemini skills:", config.inheritGeminiSkills ? "on" : "off"),
+		row("inherit Gemini MCP:", config.inheritGeminiMcp ? "on" : "off"),
 		row("digest:", config.digest ? "on" : "off"),
 		row("system prompt:", config.systemPrompt ? "on" : "off"),
 		row("ACP elicitation:", config.acp.elicitation ? "on" : "off"),

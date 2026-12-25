@@ -35,7 +35,14 @@ export interface GateExtensionHit {
 	evidence: string;
 }
 
-function readJsonIfPresent(file: string): { packages?: unknown } | undefined {
+/** Gate extensions that operate natively with dedicated agy_* gate tools
+ *  (auto mode selects "dedicated" when every detected hit is in this set). */
+export const DEDICATED_NATIVE_GATES: ReadonlySet<string> = new Set([
+	"pi-fabric",
+	"reflex-gate",
+]);
+
+function readJsonIfPresent(file: string): { packages?: unknown; extensions?: unknown } | undefined {
 	try {
 		const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
 		return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : undefined;
@@ -44,9 +51,7 @@ function readJsonIfPresent(file: string): { packages?: unknown } | undefined {
 	}
 }
 
-function packagesFrom(settingsFile: string): string[] {
-	const parsed = readJsonIfPresent(settingsFile);
-	const raw = parsed?.packages;
+function entriesFromArray(raw: unknown): string[] {
 	if (!Array.isArray(raw)) return [];
 	const out: string[] = [];
 	for (const entry of raw) {
@@ -61,20 +66,31 @@ function packagesFrom(settingsFile: string): string[] {
 	return out;
 }
 
+function settingsSpecsFrom(settingsFile: string): string[] {
+	const parsed = readJsonIfPresent(settingsFile);
+	if (!parsed) return [];
+	return [...entriesFromArray(parsed.packages), ...entriesFromArray(parsed.extensions)];
+}
+
 function nameMatchesPackage(entry: string): string | undefined {
 	// entries look like "npm:@scope/name@1.2.3", "git:...", or a bare path.
 	// Boundary-aware match: the known name must start after :/@ (or the
 	// string start) and must not be a prefix of a longer package name
 	// ("pi-permission-system-clone" must NOT match). Version suffix @x.y is
 	// fine. Peer review 2026-09-07 finding 4.
-	const lower = entry.toLowerCase();
+	const lower = entry.replace(/\\/g, "/").toLowerCase();
 	let best: string | undefined;
 	for (const name of KNOWN_GATE_PACKAGES) {
 		if (containsName(lower, name) && (best === undefined || name.length > best.length)) best = name;
 	}
-	// Longest match wins: "@xzzpig/pi-permission-system" must resolve to the
-	// scoped name, not to the shorter unscoped fork "pi-permission-system".
-	return best;
+	if (best !== undefined) return best;
+	if (containsName(lower, "@earendil-works/pi-fabric") || containsName(lower, "pi-fabric")) {
+		return "pi-fabric";
+	}
+	if (containsName(lower, "reflex-gate")) {
+		return "reflex-gate";
+	}
+	return undefined;
 }
 
 function containsName(lower: string, name: string): boolean {
@@ -120,7 +136,7 @@ export function detectPermissionGateExtensions(
 		path.join(cwd, CONFIG_DIR_NAME, "settings.json"),
 	];
 	for (const file of settingsCandidates) {
-		for (const entry of packagesFrom(file)) {
+		for (const entry of settingsSpecsFrom(file)) {
 			const name = nameMatchesPackage(entry);
 			if (name && !seen.has(name)) {
 				seen.add(name);
@@ -143,6 +159,9 @@ export function detectPermissionGateExtensions(
 		{ file: path.join(agentDir, "pi-permissions.jsonc"), name: "@monroewilliams/pi-permission-system" },
 		{ file: path.join(home, ".pi", "agent", "extensions", "permissions.json"), name: "@rhedbull/pi-permissions" },
 		{ file: path.join(cwd, ".pi", "agent", "pi-permissions.jsonc"), name: "@gotgenes/pi-permission-system" },
+		{ file: path.join(agentDir, "fabric.json"), name: "pi-fabric" },
+		{ file: path.join(agentDir, "extensions", "reflex-gate.ts"), name: "reflex-gate" },
+		{ file: path.join(agentDir, "extensions", "reflex-gate.js"), name: "reflex-gate" },
 	];
 	for (const marker of markers) {
 		if (!seen.has(marker.name)) {
@@ -160,12 +179,14 @@ export function detectPermissionGateExtensions(
 }
 
 /** Resolve the effective gate shape from config + detection. "auto" defers
- *  to detection (shadow when any gate extension is present, else off). */
+ *  to detection: "off" when nothing is detected, "dedicated" when every hit is
+ *  a dedicated-native gate (pi-fabric / reflex-gate), else "shadow". */
 export function resolveGateMode(
 	gateMode: "auto" | "shadow" | "dedicated" | "off",
 	hits: GateExtensionHit[],
 ): "shadow" | "dedicated" | "off" {
 	if (gateMode === "off") return "off";
 	if (gateMode === "shadow" || gateMode === "dedicated") return gateMode;
-	return hits.length > 0 ? "shadow" : "off";
+	if (hits.length === 0) return "off";
+	return hits.every((h) => DEDICATED_NATIVE_GATES.has(h.name)) ? "dedicated" : "shadow";
 }

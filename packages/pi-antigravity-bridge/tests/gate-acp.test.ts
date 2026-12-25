@@ -10,8 +10,14 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterAll, test } from "vitest";
+import { AcpConnection } from "../src/acp/connection.js";
 import { buildGateGroup, gateGroupKey, mergeGateGroupIntoAcpHome, stageGateHooks } from "../src/approval-hook.js";
+import { READ_ONLY_ANNOTATIONS, bridgeCatalogSplit, type McpToolDef } from "../src/bridge-catalog.js";
+import { startMcpServer, TOKEN_HEADER } from "../src/mcp-server.js";
+import { POLL_TOOL_NAME, ToolRoundTrips, answerPoll, formatEscalatedAck } from "../src/provider.js";
+import type { TurnDriver } from "../src/driver-types.js";
 
 const tempDirs: string[] = [];
 afterAll(() => {
@@ -138,4 +144,148 @@ test("merge is idempotent: re-merging keeps one gate group", () => {
 		unknown
 	>;
 	assert.deepEqual(Object.keys(written), [gateGroupKey()]);
+});
+
+async function mcpRpc(port: number, token: string, method: string, params: Record<string, unknown>, id: number) {
+	const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
+		method: "POST",
+		headers: {
+			"content-type": "application/json",
+			accept: "application/json, text/event-stream",
+			[TOKEN_HEADER]: token,
+		},
+		body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+	});
+	assert.equal(res.status, 200);
+	const text = await res.text();
+	const dataLine = text.split("\n").find((l) => l.startsWith("data:"));
+	assert.ok(dataLine, "expected SSE data line from MCP server");
+	return JSON.parse(dataLine.slice(5).trim()) as { result?: Record<string, unknown> };
+}
+
+test("ACP MCP round-trip: fabric_exec exclusive catalog, sync call, and escalation poll", async () => {
+	const root = tmpRoot();
+	const logFile = path.join(root, "acp-wire.jsonl");
+	const fakeServer = fileURLToPath(new URL("./helpers/fake-acp-server.mjs", import.meta.url));
+	const activeTurnHandle = {
+		id: "acp-turn-1",
+		outcome: Promise.resolve({ status: "OK" as const, response: "ok", finished: true, aborted: false }),
+		next: async () => null,
+		pushExternal: () => {},
+	};
+	const fakeDriver = { activeHandle: activeTurnHandle, kickIdle: () => {} } as unknown as TurnDriver;
+	const roundTrips = new ToolRoundTrips(fakeDriver, undefined, { escalateAfterMs: 40 });
+
+	const allTools = [
+		{
+			name: "fabric_exec",
+			description: "Execute TypeScript via Pi Fabric.",
+			parameters: { type: "object", properties: { code: { type: "string" } }, required: ["code"] },
+			sourceInfo: { source: "pi-fabric" },
+		},
+		{ name: "read", description: "Read file", sourceInfo: { source: "builtin", path: "builtin:read" } },
+		{ name: "bash", description: "Run shell", sourceInfo: { source: "builtin", path: "builtin:bash" } },
+		{ name: "web_search", description: "Search web", sourceInfo: { source: "pi-web-search" } },
+	];
+	const fabricPlacement = {
+		version: 1 as const,
+		mode: "full-code" as const,
+		tools: {
+			fabric_exec: "model" as const,
+			read: "program" as const,
+			bash: "program" as const,
+			web_search: "program" as const,
+		},
+	};
+
+	const started = await startMcpServer({
+		listTools: () => {
+			const { directDefs } = bridgeCatalogSplit(allTools, { mode: "all", lean: false, fabricPlacement });
+			const defs: McpToolDef[] = [
+				...directDefs,
+				{
+					name: POLL_TOOL_NAME,
+					description: "Poll escalated bridge tool result.",
+					inputSchema: { type: "object", properties: { callId: { type: "string" } }, required: ["callId"] },
+					annotations: READ_ONLY_ANNOTATIONS,
+				},
+			];
+			return defs;
+		},
+		onToolCall: (callId, name, args, signal) => {
+			if (name === POLL_TOOL_NAME) {
+				return answerPoll(roundTrips, typeof args.callId === "string" ? args.callId : "", signal, () => {});
+			}
+			return roundTrips.onToolCall(callId, name, args, signal).then((r) =>
+				"escalated" in r ? formatEscalatedAck(r) : r,
+			);
+		},
+	});
+	assert.equal(started.ok, true);
+	const handle = started.handle!;
+
+	const conn = new AcpConnection({
+		cwd: root,
+		bin: process.execPath,
+		binArgs: [fakeServer],
+		extraEnv: { ACP_FAKE_SCENARIO: "happy", ACP_FAKE_LOG: logFile },
+		mcpServers: () => [
+			{
+				name: "pi-bridge",
+				type: "http",
+				url: `http://127.0.0.1:${handle.port}/mcp`,
+				headers: [{ name: TOKEN_HEADER, value: handle.token }],
+			},
+		],
+		log: () => {},
+		onUpdate: () => {},
+		onExit: () => {},
+	});
+
+	try {
+		await conn.start();
+		await conn.newSession(root);
+		const wire = fs.readFileSync(logFile, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+		const newReq = wire.find((e) => e.method === "session/new") as { params?: { mcpServers?: Array<{ name: string }> } } | undefined;
+		assert.equal(newReq?.params?.mcpServers?.[0]?.name, "pi-bridge");
+
+		// 1. tools/list advertises only fabric_exec (with alwaysLoad) + bridge_poll_result
+		const listed = await mcpRpc(handle.port, handle.token, "tools/list", {}, 1);
+		const tools = (listed.result?.tools ?? []) as Array<{ name: string; _meta?: Record<string, unknown> }>;
+		assert.deepEqual(tools.map((t) => t.name), ["fabric_exec", POLL_TOOL_NAME]);
+		assert.equal(tools[0]?._meta?.["antigravity/alwaysLoad"], true);
+
+		// 2. Synchronous fabric_exec round-trip
+		const syncCall = mcpRpc(handle.port, handle.token, "tools/call", {
+			name: "fabric_exec",
+			arguments: { code: "return 42;" },
+		}, 2);
+		await new Promise((r) => setTimeout(r, 10));
+		assert.equal(roundTrips.pendingIds.length, 1);
+		roundTrips.resolve(roundTrips.pendingIds[0]!, "42", false);
+		const syncRes = await syncCall;
+		const syncContent = (syncRes.result?.content ?? []) as Array<{ text?: string }>;
+		assert.equal(syncContent[0]?.text, "42");
+
+		// 3. Escalation + bridge_poll_result round-trip
+		const slowRes = await mcpRpc(handle.port, handle.token, "tools/call", {
+			name: "fabric_exec",
+			arguments: { code: "await pi.bash({ cmd: 'sleep 1' }); return 'done';" },
+		}, 3);
+		const slowText = ((slowRes.result?.content ?? []) as Array<{ text?: string }>)[0]?.text ?? "";
+		assert.match(slowText, /STILL RUNNING/);
+		const idMatch = /callId "([^"]+)"/.exec(slowText);
+		assert.ok(idMatch?.[1], `expected callId in escalated ack: ${slowText}`);
+		const escalatedId = idMatch[1];
+		roundTrips.resolve(escalatedId, "done", false);
+		const polled = await mcpRpc(handle.port, handle.token, "tools/call", {
+			name: POLL_TOOL_NAME,
+			arguments: { callId: escalatedId },
+		}, 4);
+		const polledText = ((polled.result?.content ?? []) as Array<{ text?: string }>)[0]?.text ?? "";
+		assert.equal(polledText, "done");
+	} finally {
+		conn.kill();
+		await handle.close();
+	}
 });
