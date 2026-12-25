@@ -439,3 +439,141 @@ test("an approval park with no streaming antigravity turn denies with the delega
 		await s1.leave();
 	}
 });
+
+test("bridgeRealm replaces an older-version realm on /reload and waits for its teardown before attaching", async () => {
+	withTmpAgentDir();
+	const realmKey = Symbol.for("pi-antigravity-bridge.runtime");
+	const realmBrand = Symbol.for("pi-antigravity-bridge.realm.brand");
+
+	const hookScript = approvalHookScriptPath();
+	fs.mkdirSync(path.dirname(hookScript), { recursive: true });
+	fs.writeFileSync(hookScript, "// legacy hook");
+
+	let releaseDispose!: () => void;
+	const disposeGate = new Promise<void>((resolve) => {
+		releaseDispose = resolve;
+	});
+	let disposeCalls = 0;
+
+	// Shape of a 1.24.1 Realm: branded with REALM_BRAND, no REALM_VERSION_KEY,
+	// and missing setApprovalGateTools / approvalGateTools.
+	const legacyRealm = {
+		[realmBrand]: true,
+		join: () => {
+			throw new Error("legacy join must not be called");
+		},
+		stashFork: () => {},
+		consumeFork: () => ({}),
+		clearForkFor: () => {},
+		clearForks: () => {},
+		dispose: async () => {
+			disposeCalls++;
+			await disposeGate;
+			fs.rmSync(hookScript, { force: true });
+		},
+	};
+	Reflect.set(globalThis, realmKey, legacyRealm);
+
+	const upgraded = bridgeRealm();
+	assert.notEqual(upgraded, legacyRealm);
+	assert.equal(disposeCalls, 1);
+	assert.equal(upgraded.approvalGateTools(), "changes");
+	upgraded.setApprovalGateTools("all");
+	assert.equal(upgraded.approvalGateTools(), "all");
+
+	const s1 = upgraded.join({
+		sessionId: () => "sess-upgraded",
+		streamSimple: makeStream("upgraded"),
+		hasActiveTurn: () => false,
+		conversationId: () => "conv-upgraded",
+	});
+
+	let attachSettled = false;
+	const attachPromise = s1.attachBridge(makeDeps("t-upgraded"), () => {}).then((res) => {
+		attachSettled = true;
+		return res;
+	});
+
+	// Wait a tick: attachBridge must stay parked until legacy teardown finishes.
+	await new Promise((r) => setTimeout(r, 25));
+	assert.equal(attachSettled, false);
+
+	releaseDispose();
+	const attached = await attachPromise;
+	assert.equal(attached.ok, true);
+	assert.equal(attached.first, true);
+	// Legacy teardown already ran before attachBridge resolved, so newly staged
+	// artifacts written afterward cannot be deleted by the retired realm.
+	assert.equal(fs.existsSync(hookScript), false);
+	fs.writeFileSync(hookScript, "// upgraded hook");
+	assert.equal(fs.readFileSync(hookScript, "utf8"), "// upgraded hook");
+
+	await s1.leave();
+});
+
+test("bridgeRealm ignores unbranded global values and tolerates failing legacy dispose", async () => {
+	withTmpAgentDir();
+	const realmKey = Symbol.for("pi-antigravity-bridge.runtime");
+	const realmBrand = Symbol.for("pi-antigravity-bridge.realm.brand");
+
+	let foreignDisposed = false;
+	Reflect.set(globalThis, realmKey, {
+		dispose: () => {
+			foreignDisposed = true;
+		},
+	});
+	const r1 = bridgeRealm();
+	assert.equal(foreignDisposed, false);
+	assert.equal(r1.approvalGateTools(), "changes");
+	await __resetRealmForTests();
+
+	Reflect.set(globalThis, realmKey, {
+		[realmBrand]: true,
+		dispose: () => Promise.reject(new Error("teardown failed")),
+	});
+	const r2 = bridgeRealm();
+	const s = r2.join({
+		sessionId: () => "sess-after-failed-dispose",
+		streamSimple: makeStream("ok"),
+		hasActiveTurn: () => false,
+		conversationId: () => undefined,
+	});
+	const attached = await s.attachBridge(makeDeps("t-ok"), () => {});
+	assert.equal(attached.ok, true);
+	await s.leave();
+});
+
+test("disposing an upgraded realm before attachBridge waits for legacy dispose to finish", async () => {
+	withTmpAgentDir();
+	const realmKey = Symbol.for("pi-antigravity-bridge.runtime");
+	const realmBrand = Symbol.for("pi-antigravity-bridge.realm.brand");
+
+	let releaseDispose!: () => void;
+	const disposeGate = new Promise<void>((resolve) => {
+		releaseDispose = resolve;
+	});
+	let disposeCalls = 0;
+
+	Reflect.set(globalThis, realmKey, {
+		[realmBrand]: true,
+		dispose: async () => {
+			disposeCalls++;
+			await disposeGate;
+		},
+	});
+
+	bridgeRealm();
+	assert.equal(disposeCalls, 1);
+
+	let resetSettled = false;
+	const reset = __resetRealmForTests().then(() => {
+		resetSettled = true;
+	});
+
+	await new Promise((r) => setTimeout(r, 25));
+	assert.equal(resetSettled, false);
+
+	releaseDispose();
+	await reset;
+	assert.equal(resetSettled, true);
+});

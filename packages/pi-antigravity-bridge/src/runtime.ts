@@ -33,6 +33,8 @@ import { SessionStore, type AgySession } from "./sessions.js";
 
 const REALM_KEY = Symbol.for("pi-antigravity-bridge.runtime");
 const REALM_BRAND = Symbol.for("pi-antigravity-bridge.realm.brand");
+const REALM_VERSION_KEY = Symbol.for("pi-antigravity-bridge.realm.version");
+const REALM_VERSION = 2;
 const PENDING_FORK_TTL_MS = 30_000;
 
 interface PendingForkEntry {
@@ -129,14 +131,21 @@ const SEVERAL_TURNS =
 
 class Realm implements BridgeRealm {
 	readonly [REALM_BRAND] = true;
+	readonly [REALM_VERSION_KEY] = REALM_VERSION;
 	#store: SessionStore | undefined;
 	readonly #members = new Set<Member>();
 	readonly #claims = new WeakMap<AbortSignal, Member>();
 	readonly #pendingForks = new Map<string, PendingForkEntry>();
 	#starting: Promise<McpStartResult> | null = null;
 	#server: McpServerHandle | null = null;
-	#closing: Promise<void> = Promise.resolve();
+	#closing: Promise<void>;
 	#approvalGateTools: "changes" | "all" = "changes";
+
+	constructor(priorClose: Promise<void> = Promise.resolve()) {
+		this.#closing = priorClose.catch(() => {
+			/* best effort */
+		});
+	}
 
 	setApprovalGateTools(gateTools: "changes" | "all"): void {
 		this.#approvalGateTools = gateTools;
@@ -278,7 +287,10 @@ class Realm implements BridgeRealm {
 		const starting = this.#starting;
 		this.#starting = null;
 		this.#server = null;
-		if (!starting) return;
+		if (!starting) {
+			await this.#closing;
+			return;
+		}
 		this.#closing = (async () => {
 			const started = await starting;
 			await started.handle?.close();
@@ -372,15 +384,46 @@ function refusedStream(model: Model<Api>, message: string): AssistantMessageEven
 	return stream;
 }
 
+const REQUIRED_REALM_METHODS = [
+	"streamSimple",
+	"join",
+	"stashFork",
+	"consumeFork",
+	"clearForkFor",
+	"clearForks",
+	"setApprovalGateTools",
+	"approvalGateTools",
+] as const satisfies ReadonlyArray<keyof BridgeRealm>;
+
 function isRealm(value: unknown): value is Realm {
-	return typeof value === "object" && value !== null && Reflect.get(value, REALM_BRAND) === true;
+	if (typeof value !== "object" || value === null) return false;
+	if (Reflect.get(value, REALM_BRAND) !== true) return false;
+	if (Reflect.get(value, REALM_VERSION_KEY) !== REALM_VERSION) return false;
+	const candidate = value as Record<string, unknown>;
+	if (!("store" in candidate)) return false;
+	return REQUIRED_REALM_METHODS.every((method) => typeof candidate[method] === "function");
+}
+
+function retireLegacyRealm(value: unknown): Promise<void> {
+	if (typeof value !== "object" || value === null || Reflect.get(value, REALM_BRAND) !== true) {
+		return Promise.resolve();
+	}
+	const dispose = (value as { dispose?: unknown }).dispose;
+	if (typeof dispose !== "function") return Promise.resolve();
+	try {
+		return Promise.resolve(dispose.call(value)).catch(() => {
+			/* best effort */
+		});
+	} catch {
+		return Promise.resolve();
+	}
 }
 
 /** This realm's bridge runtime, created on first use. */
 export function bridgeRealm(): BridgeRealm {
 	const existing: unknown = Reflect.get(globalThis, REALM_KEY);
 	if (isRealm(existing)) return existing;
-	const realm = new Realm();
+	const realm = new Realm(retireLegacyRealm(existing));
 	Reflect.set(globalThis, REALM_KEY, realm);
 	return realm;
 }
@@ -390,4 +433,5 @@ export async function __resetRealmForTests(): Promise<void> {
 	const existing: unknown = Reflect.get(globalThis, REALM_KEY);
 	Reflect.deleteProperty(globalThis, REALM_KEY);
 	if (isRealm(existing)) await existing.dispose();
+	else await retireLegacyRealm(existing);
 }
