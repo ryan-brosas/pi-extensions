@@ -367,10 +367,16 @@ export const CODEMODE_MIXED_NOTE =
 export const ACP_TOOL_NOTE =
 	"[ACP note: the Pi Bridge tools (read, ls, grep, find, edit, write, bash) are in your tool list; call them directly. Your native file tools such as view_file only read brain artifacts and reject real filesystem paths; for any path on the user's machine use the Pi Bridge file tools. For anything that may run longer than a minute use the Pi Bridge bash tool, never native run_command or execute: a silent native command running longer than five minutes is killed and its result is lost. Bridge bash calls are safe over long waits: the bridge answers STILL RUNNING with a callId and polling delivers the result even after many minutes. Keep native commands for short tasks only.]";
 
-/** Appended after the tool-priority note when Pi Fabric owns the model tool
- *  surface in exclusive mode (full-code / enforce): fabric_exec is the single
- *  Pi execution tool, and standalone Pi core tools / captured extensions are
- *  not declared individually. Replaces ACP_TOOL_NOTE and CODEMODE_* notes. */
+/** Replaces TOOL_PRIORITY_NOTE when Pi Fabric owns the model tool surface in
+ *  exclusive mode (full-code / enforce): preserves pi-embedded priority,
+ *  bridge_poll_result, and foreground-turn rules without referencing
+ *  standalone read/bash or absent bridge_tool_info/bridge_call_tool proxies. */
+export const FABRIC_TOOL_PRIORITY_NOTE =
+	"[Tool priority: this conversation runs inside pi, not as a standalone agy session; the user only sees what surfaces in pi. Native interactive tools, for example ask_question, never reach the user unless ACP elicitation is enabled. When a Pi Bridge tool covers the same purpose, always use it over agy's native tools. When a bridge call answers STILL RUNNING with a callId, poll bridge_poll_result before doing other work until it lands; if a poll answer tells you to stop polling and end your turn, obey it and the result will arrive as your next message. Never delegate through native invoke_subagent, run_subagent, or manage_subagents when Pi Fabric or a pi delegation tool is available, because native subagents run inside agy and are invisible to pi. Your turn ends when your reply ends, and pi never waits for agy's own wake-ups: never let a native run_command go to the background (keep WaitMsBeforeAsync at 0) and never use the native schedule tool or timers.]";
+
+/** Appended after the Fabric tool-priority note when Pi Fabric owns the model
+ *  tool surface in exclusive mode (full-code / enforce) and fabric_exec is
+ *  present in the direct MCP catalog. Replaces ACP_TOOL_NOTE and CODEMODE_* notes. */
 export const FABRIC_EXEC_NOTE =
 	`[Pi Fabric full-code mode: fabric_exec is your single Pi tool execution surface. Standalone Pi tools (read, bash, edit, write, grep, find, ls) and captured extensions are not declared individually; invoke them inside fabric_exec TypeScript programs via pi.* (pi.read, pi.bash, pi.edit, pi.write, pi.grep, pi.find, pi.ls), extensions.<name>(args), mcp.<server>.<tool>(args), and Fabric providers. Top-level await and return are supported. Batch independent reads, searches, edits, and commands in one fabric_exec program and return a compact summary rather than looking for standalone Pi tools or calling agy native file/shell tools.]`;
 
@@ -404,7 +410,7 @@ export function buildFullPrompt(
  *  a lean agent never has; the staged lean agent body is the protocol. */
 function toolNotes(options?: { codemodeOnly?: boolean; codemodeMixed?: boolean; acpToolsDirect?: boolean; fabricExclusive?: boolean; fabricExecDirect?: boolean; lean?: boolean; elicitation?: boolean }): string {
 	if (options?.lean) return "";
-	const parts = [TOOL_PRIORITY_NOTE];
+	const parts = [options?.fabricExclusive ? FABRIC_TOOL_PRIORITY_NOTE : TOOL_PRIORITY_NOTE];
 	if (options?.elicitation) parts.push(ELICITATION_NOTE);
 	if (options?.fabricExclusive) {
 		if (options.fabricExecDirect !== false) parts.push(FABRIC_EXEC_NOTE);

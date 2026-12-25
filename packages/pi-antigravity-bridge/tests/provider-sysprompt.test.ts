@@ -16,6 +16,7 @@ import {
 	CODEMODE_MIXED_NOTE,
 	CODEMODE_NOTE,
 	FABRIC_EXEC_NOTE,
+	FABRIC_TOOL_PRIORITY_NOTE,
 	SYS_PROMPT_UPDATE_CAP,
 	SYSTEM_PROMPT_END,
 	ELICITATION_NOTE,
@@ -1389,16 +1390,33 @@ test("elicitation note rides the tool notes only when enabled", () => {
 	assert.ok(on.indexOf(ELICITATION_NOTE) > on.indexOf(TOOL_PRIORITY_NOTE));
 });
 
-test("fabricExclusive ships FABRIC_EXEC_NOTE and suppresses ACP_TOOL_NOTE / CODEMODE notes", () => {
+test("fabricExclusive ships FABRIC_TOOL_PRIORITY_NOTE + FABRIC_EXEC_NOTE and omits proxy/standalone notes", () => {
 	const out = buildFullPrompt(SYS, "", "hello", {
 		fabricExclusive: true,
 		acpToolsDirect: true,
 		codemodeOnly: true,
 		codemodeMixed: true,
 	});
+	assert.ok(out.includes(FABRIC_TOOL_PRIORITY_NOTE), "FABRIC_TOOL_PRIORITY_NOTE must be included");
 	assert.ok(out.includes(FABRIC_EXEC_NOTE), "FABRIC_EXEC_NOTE must be included");
+	assert.equal(out.includes(TOOL_PRIORITY_NOTE), false, "TOOL_PRIORITY_NOTE must be suppressed");
+	assert.equal(out.includes("bridge_tool_info"), false, "bridge_tool_info must not be mentioned");
+	assert.equal(out.includes("bridge_call_tool"), false, "bridge_call_tool must not be mentioned");
 	assert.equal(out.includes(ACP_TOOL_NOTE), false, "ACP_TOOL_NOTE must be suppressed");
 	assert.equal(out.includes(CODEMODE_NOTE), false, "CODEMODE_NOTE must be suppressed");
 	assert.equal(out.includes(CODEMODE_MIXED_NOTE), false, "CODEMODE_MIXED_NOTE must be suppressed");
-	assert.ok(out.indexOf(FABRIC_EXEC_NOTE) > out.indexOf(TOOL_PRIORITY_NOTE));
+	assert.ok(out.indexOf(FABRIC_EXEC_NOTE) > out.indexOf(FABRIC_TOOL_PRIORITY_NOTE));
+
+	const filtered = buildFullPrompt(SYS, "", "hello", {
+		fabricExclusive: true,
+		fabricExecDirect: false,
+		acpToolsDirect: true,
+		codemodeOnly: true,
+		codemodeMixed: true,
+	});
+	assert.ok(filtered.includes(FABRIC_TOOL_PRIORITY_NOTE), "FABRIC_TOOL_PRIORITY_NOTE must be included");
+	assert.equal(filtered.includes(FABRIC_EXEC_NOTE), false, "FABRIC_EXEC_NOTE must be omitted when filtered");
+	assert.equal(filtered.includes(TOOL_PRIORITY_NOTE), false, "TOOL_PRIORITY_NOTE must be suppressed");
+	assert.equal(filtered.includes("bridge_tool_info"), false, "bridge_tool_info must not be mentioned");
+	assert.equal(filtered.includes("bridge_call_tool"), false, "bridge_call_tool must not be mentioned");
 });
