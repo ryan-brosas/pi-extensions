@@ -235,11 +235,12 @@ export function bridgeCatalogSplit<T extends BridgeToolInfo>(
 		return { directDefs: [], proxiedForInfo: [], fabricExclusive: false };
 	}
 	if (isFabricExclusivePlacement(opts.fabricPlacement)) {
-		const directDefs = authorized
-			.filter((t) => opts.fabricPlacement!.tools[t.name] === "model")
-			.map(toDirectToolDef)
-			.sort((a, b) => compareCodepoint(a.name, b.name));
-		return { directDefs, proxiedForInfo: [], fabricExclusive: true };
+		const modelTools = authorized.filter((t) => opts.fabricPlacement!.tools[t.name] === "model");
+		const directDefs = modelTools.map(toDirectToolDef).sort((a, b) => compareCodepoint(a.name, b.name));
+		// Lean agents never see typed MCP schemas (AGENTS.md): preserve bridge_tool_info
+		// discovery strictly over model-placed tools under lean, while keeping non-lean
+		// exclusive sessions free of the proxy pair.
+		return { directDefs, proxiedForInfo: opts.lean ? modelTools : [], fabricExclusive: true };
 	}
 	if (opts.mode === "codemode") {
 		const cm = codemodeCatalog(authorized, opts.lean ? undefined : opts.extras);

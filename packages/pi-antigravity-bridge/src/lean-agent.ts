@@ -78,6 +78,9 @@ export function leanAgentBody({
 			parts.push(`Additional direct pi tools, call by ToolName with their arguments: ${otherDirect.join(", ")}.`);
 		}
 		parts.push(
+			'To inspect full parameter schemas for available pi tools, call ToolName "bridge_tool_info" with Arguments {"names":["*"]} or {"names":["<tool>"]}.',
+		);
+		parts.push(
 			'When a call answers STILL RUNNING with a callId, call ToolName "bridge_poll_result" with Arguments {"callId":"<id>"} until it settles. If the poll answer tells you to stop polling and end the turn, obey it: the settled result arrives as your next message.',
 		);
 		parts.push(

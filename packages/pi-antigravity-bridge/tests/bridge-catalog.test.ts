@@ -719,4 +719,26 @@ describe("Pi Fabric exclusive tool placement", () => {
 		expect(mcpSplit.directDefs).toEqual([]);
 		expect(mcpSplit.proxiedForInfo).toEqual([]);
 	});
+
+	it("preserves bridge_tool_info discovery strictly over model-placed tools for lean exclusive agents", () => {
+		const exclusivePlacement = {
+			version: 1 as const,
+			mode: "full-code" as const,
+			tools: {
+				fabric_exec: "model" as const,
+				foreground_tool: "model" as const,
+				read: "program" as const,
+				bash: "program" as const,
+				web_search: "program" as const,
+			},
+		};
+		const leanSplit = bridgeCatalogSplit(fabricTools, {
+			mode: "all",
+			lean: true,
+			fabricPlacement: exclusivePlacement,
+		});
+		expect(leanSplit.fabricExclusive).toBe(true);
+		expect(leanSplit.directDefs.map((t) => t.name)).toEqual(["fabric_exec", "foreground_tool"]);
+		expect(leanSplit.proxiedForInfo.map((t) => t.name)).toEqual(["fabric_exec", "foreground_tool"]);
+	});
 });
