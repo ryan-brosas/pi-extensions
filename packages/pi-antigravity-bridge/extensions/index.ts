@@ -121,6 +121,7 @@ import {
 	bridgeRealm,
 	liveSessionId,
 	type BridgeEndpoint,
+	type BridgeRealm,
 	type RealmSession,
 } from "../src/runtime.js";
 import {
@@ -1631,57 +1632,20 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 					if (unstaged.wrote) fileLog.log("approval-unstaged", unstaged, "info");
 					realm.setApprovalGateTools("changes");
 				} else {
-					const shadowCheckNames = GATE_TOOL_KINDS.filter((name) => !registeredShadowTools.has(name));
-					const collisions = mode === "shadow" ? findToolCollisions(pi.getAllTools(), shadowCheckNames) : [];
-					if (collisions.length > 0) {
-						const summary = collisions
-							.map((c) => `${c.name} (${c.path || c.source || "unknown source"})`)
-							.join(", ");
-						const reason = `shadow approval gate collides with ${summary}; set approvals.gateMode to "dedicated" or disable the conflicting extension`;
-						removeGateHooks();
-						gateUnavailable = reason;
-						fileLog.log("approval-shadow-collision", { collisions }, "error");
-						return;
-					}
 					const gateTools = cfg.approvals.gateTools;
-					// Latch the coverage the hooks are staged with: the approval server
-					// and AskAntigravity read this value, never live config, so a
-					// mid-session change cannot drift from the staged matcher.
-					realm.setApprovalGateTools(gateTools);
-					if (realm.approvalGateTools() !== gateTools) {
-						// Upgraded over a pre-gateTools realm whose shared MCP listener only
-						// enforces "changes". Fail closed for this session without touching
-						// the shared hooks file so live sibling sessions keep working.
-						const reason = `approvals.gateTools="${gateTools}" requires restarting pi after upgrading pi-antigravity-bridge`;
-						gateUnavailable = reason;
-						fileLog.log("approval-gate-tools-restart-required", { gateTools }, "error");
+					const gateStage = stageSessionGateHooks({
+						mode,
+						gateTools,
+						pi,
+						registeredShadowTools,
+						realm,
+						handle: r.handle,
+						log: fileLog.log.bind(fileLog),
+					});
+					if (!gateStage.ok) {
+						gateUnavailable = gateStage.reason;
 						return;
 					}
-					// Script: per-realm file; 0600 because the realm token is
-					// embedded (peer review 2026-09-07). Re-stage idempotently so
-					// a partial failure on an earlier session never leaves the
-					// gate un-staged while gateActive is true.
-					const scriptPath = approvalHookScriptPath();
-					fs.mkdirSync(path.dirname(scriptPath), { recursive: true, mode: 0o700 });
-					fs.writeFileSync(
-						scriptPath,
-						hookScriptSource({
-							port: r.handle.port,
-							token: r.handle.realmToken,
-							deadlineMs: APPROVAL_PARK_MS,
-						}),
-						{ mode: 0o600 },
-					);
-					// Private per-realm staging (issue #5 isolation): the gate group goes
-					// into the bridge add-dir that ONLY this process's agy receives.
-					const staged = stageGateHooks(bridgeMcpConfigDir(), {
-						port: r.handle.port,
-						token: r.handle.realmToken,
-						scriptPath,
-						parkBudgetMs: APPROVAL_PARK_MS,
-						gateTools,
-					});
-					fileLog.log("approval-staged", { mode, script: scriptPath, ...staged }, staged.wrote ? "info" : "debug");
 
 					// Gate bases: factory twins of pi's own builtins (public API).
 					// pi.getAllTools() is unusable here: it returns ToolInfo, which
@@ -2927,4 +2891,65 @@ async function runEngineModal(ui: ExtensionUIContext, ctx: AgyCommandCtx): Promi
 	saveConfig({ engine: picked });
 	ui.notify(savedEngineMessage(picked), "info");
 	if (picked === "acp") void ctx.checkAgySetup({ ui, mode: "tui" }, "acp", true);
+}
+
+function stageSessionGateHooks(args: {
+	mode: "shadow" | "dedicated";
+	gateTools: GateTools;
+	pi: ExtensionAPI;
+	registeredShadowTools: ReadonlySet<string>;
+	realm: BridgeRealm;
+	handle: BridgeEndpoint;
+	log: DailyLogger["log"];
+}): { ok: true } | { ok: false; reason: string } {
+	const { mode, gateTools, pi, registeredShadowTools, realm, handle, log } = args;
+	const shadowCheckNames = GATE_TOOL_KINDS.filter((name) => !registeredShadowTools.has(name));
+	const collisions = mode === "shadow" ? findToolCollisions(pi.getAllTools(), shadowCheckNames) : [];
+	if (collisions.length > 0) {
+		const summary = collisions
+			.map((c) => `${c.name} (${c.path || c.source || "unknown source"})`)
+			.join(", ");
+		const reason = `shadow approval gate collides with ${summary}; set approvals.gateMode to "dedicated" or disable the conflicting extension`;
+		removeGateHooks();
+		log("approval-shadow-collision", { collisions }, "error");
+		return { ok: false, reason };
+	}
+	// Latch the coverage the hooks are staged with: the approval server
+	// and AskAntigravity read this value, never live config, so a
+	// mid-session change cannot drift from the staged matcher.
+	realm.setApprovalGateTools(gateTools);
+	if (realm.approvalGateTools() !== gateTools) {
+		// Upgraded over a pre-gateTools realm whose shared MCP listener only
+		// enforces "changes". Fail closed for this session without touching
+		// the shared hooks file so live sibling sessions keep working.
+		const reason = `approvals.gateTools="${gateTools}" requires restarting pi after upgrading pi-antigravity-bridge`;
+		log("approval-gate-tools-restart-required", { gateTools }, "error");
+		return { ok: false, reason };
+	}
+	// Script: per-realm file; 0600 because the realm token is
+	// embedded (peer review 2026-09-07). Re-stage idempotently so
+	// a partial failure on an earlier session never leaves the
+	// gate un-staged while gateActive is true.
+	const scriptPath = approvalHookScriptPath();
+	fs.mkdirSync(path.dirname(scriptPath), { recursive: true, mode: 0o700 });
+	fs.writeFileSync(
+		scriptPath,
+		hookScriptSource({
+			port: handle.port,
+			token: handle.realmToken,
+			deadlineMs: APPROVAL_PARK_MS,
+		}),
+		{ mode: 0o600 },
+	);
+	// Private per-realm staging (issue #5 isolation): the gate group goes
+	// into the bridge add-dir that ONLY this process's agy receives.
+	const staged = stageGateHooks(bridgeMcpConfigDir(), {
+		port: handle.port,
+		token: handle.realmToken,
+		scriptPath,
+		parkBudgetMs: APPROVAL_PARK_MS,
+		gateTools,
+	});
+	log("approval-staged", { mode, script: scriptPath, ...staged }, staged.wrote ? "info" : "debug");
+	return { ok: true };
 }
