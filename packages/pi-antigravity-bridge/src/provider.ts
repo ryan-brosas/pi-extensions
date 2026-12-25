@@ -378,7 +378,7 @@ export const FABRIC_TOOL_PRIORITY_NOTE =
  *  tool surface in exclusive mode (full-code / enforce) and fabric_exec is
  *  present in the direct MCP catalog. Replaces ACP_TOOL_NOTE and CODEMODE_* notes. */
 export const FABRIC_EXEC_NOTE =
-	`[Pi Fabric full-code mode: fabric_exec is your single Pi tool execution surface. Standalone Pi tools (read, bash, edit, write, grep, find, ls) and captured extensions are not declared individually; invoke them inside fabric_exec TypeScript programs via pi.* (pi.read, pi.bash, pi.edit, pi.write, pi.grep, pi.find, pi.ls), extensions.<name>(args), mcp.<server>.<tool>(args), and Fabric providers. Top-level await and return are supported. Batch independent reads, searches, edits, and commands in one fabric_exec program and return a compact summary rather than looking for standalone Pi tools or calling agy native file/shell tools.]`;
+	`[Pi Fabric full-code mode: fabric_exec is your single Pi tool execution surface. Standalone Pi tools (read, bash, edit, write, grep, find, ls) and captured extensions are not declared individually; invoke them inside fabric_exec programs using the language and runtime surface specified by fabric_exec's live tool description and system guidance (pi.*, extensions.*, mcp.*, and Fabric providers). Batch independent reads, searches, edits, and commands in one fabric_exec program and return a compact summary rather than looking for standalone Pi tools or calling agy native file/shell tools.]`;
 
 export function buildFullPrompt(
 	systemPrompt: string | undefined,

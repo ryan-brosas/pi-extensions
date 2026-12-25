@@ -243,5 +243,11 @@ describe("stageLeanAgentInHome", () => {
 		assert.equal(body.includes("bridge_tool_info"), true);
 		assert.equal(body.includes("bridge_call_tool"), false);
 		assert.equal(body.includes('"codemode"'), false);
+		const pyBody = leanAgentBody({
+			tools: [{ name: "fabric_exec", description: "Run Python via Fabric." }],
+			fabricExclusive: true,
+		});
+		assert.equal(pyBody.includes("Run Python via Fabric."), true);
+		assert.equal(pyBody.includes("TypeScript"), false);
 	});
 });

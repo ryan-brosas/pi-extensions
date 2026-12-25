@@ -67,7 +67,7 @@ export function leanAgentBody({
 		const modelToolNames = tools.map((t) => t.name);
 		if (available.has("fabric_exec")) {
 			parts.push(
-				'Pi Fabric exclusive mode is active: run all pi tool work through ToolName "fabric_exec" with Arguments {"code": "<TypeScript source>"} (plus optional payloads/display/timeoutMs).',
+				'Pi Fabric exclusive mode is active: run all pi tool work through ToolName "fabric_exec" with Arguments {"code": "<program source>"} (plus optional payloads/display/timeoutMs), following the language and runtime contract in the fabric_exec description below.',
 			);
 			const fe = tools.find((t) => t.name === "fabric_exec");
 			if (fe?.description) parts.push(fe.description);

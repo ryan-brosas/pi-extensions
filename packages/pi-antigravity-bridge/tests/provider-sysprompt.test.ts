@@ -1406,6 +1406,7 @@ test("fabricExclusive ships FABRIC_TOOL_PRIORITY_NOTE + FABRIC_EXEC_NOTE and omi
 	assert.equal(out.includes(CODEMODE_NOTE), false, "CODEMODE_NOTE must be suppressed");
 	assert.equal(out.includes(CODEMODE_MIXED_NOTE), false, "CODEMODE_MIXED_NOTE must be suppressed");
 	assert.ok(out.indexOf(FABRIC_EXEC_NOTE) > out.indexOf(FABRIC_TOOL_PRIORITY_NOTE));
+	assert.equal(FABRIC_EXEC_NOTE.includes("TypeScript"), false, "FABRIC_EXEC_NOTE must remain kernel-language-neutral");
 
 	const filtered = buildFullPrompt(SYS, "", "hello", {
 		fabricExclusive: true,
